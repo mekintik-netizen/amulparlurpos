@@ -124,15 +124,26 @@ describe('2. Firebase Spark Free Plan Optimizations (50+ Active Shops)', () => {
     expect(salesUi).toContain('Load Older Records');
   });
 
-  it('uses atomic writeBatch for both multi-item POS Sales and multi-item Purchase entries', () => {
+  it('uses atomic chunked writeBatch for multi-item POS Sales, Purchase entries, and bulk catalog sync', () => {
     const syncSrc = readFile('src/storage/firestoreSync.ts');
     expect(syncSrc).toContain('export async function syncSaleBillAtomicallyToCloud');
     expect(syncSrc).toContain('export async function syncPurchaseBillAtomicallyToCloud');
+    expect(syncSrc).toContain('export async function syncProductsBatchToCloud');
+    expect(syncSrc).toContain('async function commitBatchedSetOps');
     expect(syncSrc).toContain('const batch = writeBatch(db);');
+    expect(syncSrc).toContain('boundedSubCol(\'purchases\', \'purchaseDate\')');
+    expect(syncSrc).toContain('boundedSubCol(\'sales\', \'date\')');
 
     const repoSrc = readFile('src/storage/repositories.ts');
     expect(repoSrc).toContain('syncSaleBillAtomicallyToCloud');
     expect(repoSrc).toContain('syncPurchaseBillAtomicallyToCloud');
+    expect(repoSrc).toContain('syncProductsBatchToCloud');
+
+    const excelSrc = readFile('src/components/catalog/ExcelProductImportModal.tsx');
+    expect(excelSrc).toContain('AppRepository.products.saveMany');
+
+    const appSrc = readFile('src/App.tsx');
+    expect(appSrc).toContain("if (currentUser?.role !== 'ADMIN') return;");
   });
 });
 

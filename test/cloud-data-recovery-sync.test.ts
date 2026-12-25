@@ -55,10 +55,15 @@ vi.mock('firebase/firestore', () => ({
   }),
   getDocs: vi.fn(async (qRef: any) => {
     const p = qRef.__path as string;
-    const filterInfo = (qRef.__constraints || [])
-      .map((c: any) => `${c.field}=${c.value}`)
-      .join('&');
+    const whereConstraints = (qRef.__constraints || []).filter(
+      (c: any) => c.op !== 'limit' && c.op !== 'orderBy'
+    );
+    const hasLimitConstraint = (qRef.__constraints || []).some((c: any) => c.op === 'limit');
+    const filterInfo = whereConstraints.map((c: any) => `${c.field}=${c.value}`).join('&');
     queriedPaths.push(filterInfo ? `${p}?${filterInfo}` : p);
+    if (hasLimitConstraint) {
+      queriedPaths.push(`${p}[bounded]`);
+    }
 
     // Simulate permission-denied on an optional unused subcollection to prove resilience
     if (p === 'shops/shop-legacy-01/expenses') {
@@ -289,6 +294,8 @@ describe('Cloud Firestore Data Preservation & Historical Recovery', () => {
     expect(queriedPaths).toContain('shops/shop-legacy-01/khata');
     expect(queriedPaths).toContain('expenses?shopId=shop-legacy-01');
     expect(queriedPaths).toContain('bankEntries?shopId=shop-legacy-01');
+    expect(queriedPaths).toContain('purchases[bounded]');
+    expect(queriedPaths).toContain('sales[bounded]');
 
     // Confirm shopId and doc.id were normalized on all subcollection records
     expect(savedShops[0].id).toBe('shop-legacy-01');

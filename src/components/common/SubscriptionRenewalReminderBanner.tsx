@@ -14,7 +14,7 @@
 import React, { useState, useEffect } from 'react';
 import { Sparkles, ArrowRight, X, QrCode } from 'lucide-react';
 import { Shop, SubscriptionSettingsConfig } from '../../types/index.ts';
-import { isShopSubscriptionActive, isNewShop } from '../../storage/subscription.ts';
+import { isShopSubscriptionActive, isNewShop, isLifetimePlan } from '../../storage/subscription.ts';
 import { getCachedSubscriptionSettings, subscribeToSubscriptionSettings } from '../../storage/subscriptionSettings.ts';
 import { SubscriptionExpiredLockOverlay } from './SubscriptionExpiredLockOverlay.tsx';
 
@@ -38,9 +38,10 @@ export const SubscriptionRenewalReminderBanner: React.FC<SubscriptionRenewalRemi
     return () => unsub();
   }, []);
 
-  if (!currentShop || isDismissed) return null;
+  if (!currentShop || isDismissed || isLifetimePlan(currentShop)) return null;
 
   const subCheck = isShopSubscriptionActive(currentShop);
+  if (subCheck.isLifetime) return null;
 
   // Only display if plan is still active, but within warning threshold (default 10 days)
   const threshold = config.warningDaysThreshold || 10;

@@ -44,6 +44,7 @@ import {
   printWithDynamicTitle,
   RECEIPT_FOOTER_BRAND_CREDIT
 } from '../../utils/shopPdfBranding.ts';
+import { getShopPlanTier, isLifetimePlan, isShopSubscriptionActive } from '../../storage/subscription.ts';
 
 interface ShopProfileManagementProps {
   currentShop: Shop;
@@ -315,13 +316,43 @@ export const ShopProfileManagement: React.FC<ShopProfileManagementProps> = ({
       {/* Page Header */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 mb-1">
+          <div className="flex flex-wrap items-center gap-2 mb-1">
             <span className="bg-blue-100 dark:bg-blue-900/40 text-[#005A9C] dark:text-blue-300 text-[10px] font-black uppercase px-2 py-0.5 rounded tracking-wide">
               Shop Settings
             </span>
             <span className="text-xs font-mono font-bold text-slate-500">
               {currentShop.shopCode}
             </span>
+            {(() => {
+              const subStatus = isShopSubscriptionActive(currentShop);
+              const tier = getShopPlanTier(currentShop);
+              if (isLifetimePlan(currentShop) || subStatus.isLifetime) {
+                return (
+                  <span className="no-print inline-flex items-center gap-1.5 bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full">
+                    <ShieldCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>Lifetime Plan Active</span>
+                    {(currentShop.discountAmount || 0) > 0 && (
+                      <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                        • {currentShop.discountNote || `₹${currentShop.discountAmount!.toLocaleString('en-IN')} Special Discount`}
+                      </span>
+                    )}
+                  </span>
+                );
+              }
+              return (
+                <span className={`no-print inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                  subStatus.isActive
+                    ? tier === 'trial'
+                      ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 border-sky-200 dark:border-sky-800'
+                      : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800'
+                    : 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800'
+                }`}>
+                  {tier === 'trial' ? '1 Month Free Trial' : 'Monthly Plan'}
+                  {' • '}
+                  {subStatus.isActive ? `${subStatus.daysRemaining}d left` : 'Expired'}
+                </span>
+              );
+            })()}
           </div>
           <h2 className="text-xl font-black text-slate-900 dark:text-white flex items-center gap-2">
             <Store className="w-5 h-5 text-[#005A9C]" />

@@ -106,27 +106,41 @@ export const SubscriptionExpiredLockOverlay: React.FC<SubscriptionExpiredLockOve
   const isWarningMode = previewMode === 'WARNING_10_DAYS';
 
   // Determine if this is a New Shop (First Month / Onboarding Expiry / Free Trial) or Existing Shop
-  const isNew = shopTypeOverride 
+  const isNew = shopTypeOverride
     ? shopTypeOverride === 'NEW_SHOP'
     : isNewShop(currentShop);
+
+  const [selectedPayOption, setSelectedPayOption] = useState<'monthly' | 'lifetime'>('monthly');
 
   // Pricing configuration
   const setupCharge = config.setupFee || 2500;
   const monthlyCharge = config.monthlyFee || 500;
   const newShopTotal = config.newShopTotalFee || (setupCharge + monthlyCharge);
-  const totalPayable = isNew ? newShopTotal : monthlyCharge;
+  const monthlyPayable = isNew ? newShopTotal : monthlyCharge;
+
+  const lifetimeBasePrice = config.lifetimeBasePrice || 10000;
+  // Use shop-specific admin discount if set (when on trial/monthly offer), else global config discount
+  const adminLifetimeDiscount =
+    currentShop.discountAmount && currentShop.discountAmount > 0 && currentShop.basePrice === lifetimeBasePrice
+      ? currentShop.discountAmount
+      : config.lifetimeDiscountAmount && config.lifetimeDiscountAmount > 0
+      ? config.lifetimeDiscountAmount
+      : 0;
+  const lifetimeFinalPayable = Math.max(0, lifetimeBasePrice - adminLifetimeDiscount);
+  const isLifetimeSelected = isNew && selectedPayOption === 'lifetime';
+  const totalPayable = isLifetimeSelected ? lifetimeFinalPayable : monthlyPayable;
 
   // Days remaining calculation
   const subCheck = isShopSubscriptionActive(currentShop);
   const daysRemaining = subCheck.daysRemaining > 0 ? subCheck.daysRemaining : 10;
 
   // URLs
-  const qrCodeUrl = getUpiQrCodeUrl(config, totalPayable, currentShop, isNew);
-  const whatsappUrl = getWhatsAppPaymentLink(config, currentShop, totalPayable, isNew);
+  const qrCodeUrl = getUpiQrCodeUrl(config, totalPayable, currentShop, isNew && !isLifetimeSelected, isLifetimeSelected);
+  const whatsappUrl = getWhatsAppPaymentLink(config, currentShop, totalPayable, isNew && !isLifetimeSelected, isLifetimeSelected);
 
   // Headers and Messages tailored by shop tier
   const title = isNew
-    ? (isWarningMode 
+    ? (isWarningMode
         ? '⚠️ ૧ મહિનાનું ફ્રી ટ્રાયલ સમાપ્તિ (First Month Onboarding)'
         : '⚠️ ૧ મહિનાનું ફ્રી ટ્રાયલ સમાપ્ત (Trial Expired)')
     : (isWarningMode
@@ -142,8 +156,8 @@ export const SubscriptionExpiredLockOverlay: React.FC<SubscriptionExpiredLockOve
 
   // Modal Container: fixed overlay for real expiry, or inline container for Admin Demo preview
   const wrapperClass = isPreview
-    ? 'w-full flex items-center justify-center p-2'
-    : 'fixed inset-0 z-50 bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fadeIn select-none';
+    ? 'no-print w-full flex items-center justify-center p-2'
+    : 'no-print fixed inset-0 z-50 bg-slate-900/95 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fadeIn select-none';
 
   return (
     <div className={wrapperClass}>
@@ -161,13 +175,13 @@ export const SubscriptionExpiredLockOverlay: React.FC<SubscriptionExpiredLockOve
             <div className="text-left">
               <div className="text-xs font-black text-blue-900 dark:text-blue-400">PARLOURPRO POS</div>
               <div className="text-[10px] text-slate-400 font-mono">
-                {isNew ? 'નવું પાર્લર (New Shop Onboarding)' : 'ચાલુ પાર્લર (Regular Shop Renewal)'}
+                {isNew ? 'નવું પાર્લર (Choose Monthly or Lifetime)' : 'ચાલુ પાર્લર (Regular Shop Renewal)'}
               </div>
             </div>
           </div>
 
           <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider ${
-            isWarningMode 
+            isWarningMode
               ? 'bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300'
               : 'bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
           }`}>
@@ -192,29 +206,102 @@ export const SubscriptionExpiredLockOverlay: React.FC<SubscriptionExpiredLockOve
 
         {/* Gujarati Message Content Box */}
         <div className={`border rounded-2xl p-3.5 text-xs leading-relaxed font-semibold my-3 text-left sm:text-center shadow-2xs ${
-          isNew 
+          isNew
             ? 'bg-blue-50/90 dark:bg-blue-950/40 border-blue-300/80 dark:border-blue-900/60 text-blue-950 dark:text-blue-200'
             : 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-300/80 dark:border-amber-900/60 text-amber-950 dark:text-amber-200'
         }`}>
           {messageContent}
         </div>
 
+        {/* Both Plan Options for Trial / New Shops */}
+        {isNew && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 my-3 text-left">
+            <button
+              type="button"
+              onClick={() => setSelectedPayOption('monthly')}
+              className={`p-3 rounded-2xl border-2 transition cursor-pointer ${
+                selectedPayOption === 'monthly'
+                  ? 'border-blue-600 bg-blue-50/80 dark:bg-blue-950/40 shadow-xs'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-300'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-black text-blue-900 dark:text-blue-300 uppercase">Monthly Plan</span>
+                {selectedPayOption === 'monthly' && <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />}
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 dark:text-white mt-1">
+                ₹{newShopTotal.toLocaleString('en-IN')}
+                <span className="text-[10px] font-sans font-semibold text-slate-500 ml-1">1st month</span>
+              </div>
+              <div className="text-[10px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
+                ₹{setupCharge.toLocaleString('en-IN')} Setup + ₹{monthlyCharge.toLocaleString('en-IN')}/month (then ₹{monthlyCharge.toLocaleString('en-IN')}/month)
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSelectedPayOption('lifetime')}
+              className={`p-3 rounded-2xl border-2 transition cursor-pointer relative ${
+                selectedPayOption === 'lifetime'
+                  ? 'border-emerald-600 bg-emerald-50/80 dark:bg-emerald-950/40 shadow-xs'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-emerald-300'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[11px] font-black text-emerald-800 dark:text-emerald-300 uppercase">Lifetime Top-Up</span>
+                {selectedPayOption === 'lifetime' && <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />}
+              </div>
+              <div className="text-base font-black font-mono text-slate-900 dark:text-white mt-1 flex items-baseline gap-1.5">
+                {adminLifetimeDiscount > 0 ? (
+                  <>
+                    <span className="text-xs line-through text-slate-400">
+                      ₹{lifetimeBasePrice.toLocaleString('en-IN')}
+                    </span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      ₹{lifetimeFinalPayable.toLocaleString('en-IN')}
+                    </span>
+                  </>
+                ) : (
+                  <span>₹{lifetimeBasePrice.toLocaleString('en-IN')}</span>
+                )}
+                <span className="text-[10px] font-sans font-semibold text-slate-500">one-time</span>
+              </div>
+              <div className="text-[10px] text-emerald-700 dark:text-emerald-300 mt-1 font-semibold leading-snug">
+                {adminLifetimeDiscount > 0
+                  ? `Special ₹${adminLifetimeDiscount.toLocaleString('en-IN')} Discount Applied • No monthly expiry`
+                  : 'One-time payment • No monthly lock or expiry'}
+              </div>
+            </button>
+          </div>
+        )}
+
         {/* Payment Details Box with Explicit Line-Item Breakdown */}
         <div className="my-3.5 p-4 bg-slate-50 dark:bg-slate-800/70 rounded-2xl border-2 border-blue-500/30 dark:border-blue-500/20 shadow-xs flex flex-col items-center">
           {/* Prominent Amount Highlight */}
           <div className={`w-full text-white rounded-xl py-2 px-4 shadow-sm mb-3.5 ${
-            isNew 
+            isLifetimeSelected
+              ? 'bg-linear-to-r from-emerald-700 via-teal-700 to-emerald-800'
+              : isNew
               ? 'bg-linear-to-r from-blue-800 via-indigo-700 to-blue-900'
               : 'bg-linear-to-r from-blue-700 via-[#005A9C] to-blue-800'
           }`}>
             <div className="text-[10px] uppercase font-bold tracking-widest text-blue-100">
-              {isNew ? 'નવા પાર્લર માટે પ્રથમ મહિનાનું કુલ પેમેન્ટ' : 'સબ્સ્ક્રિપ્શન રિન્યુઅલ ફી / RENEWAL AMOUNT'}
+              {isLifetimeSelected
+                ? 'લાઇફટાઇમ વન-ટાઇમ ટોપ-અપ પેમેન્ટ'
+                : isNew
+                ? 'નવા પાર્લર માટે પ્રથમ મહિનાનું કુલ પેમેન્ટ'
+                : 'સબ્સ્ક્રિપ્શન રિન્યુઅલ ફી / RENEWAL AMOUNT'}
             </div>
-            <div className="text-xl sm:text-2xl font-black tracking-tight mt-0.5 flex items-center justify-center gap-1">
+            <div className="text-xl sm:text-2xl font-black tracking-tight mt-0.5 flex items-center justify-center gap-1.5">
               <span>રકમ / Amount:</span>
+              {isLifetimeSelected && adminLifetimeDiscount > 0 && (
+                <span className="text-sm line-through text-emerald-200 font-mono">
+                  ₹{lifetimeBasePrice.toLocaleString('en-IN')}
+                </span>
+              )}
               <span className="text-yellow-300 font-mono">₹{totalPayable.toLocaleString('en-IN')}</span>
               <span className="text-xs font-semibold text-blue-100">
-                {isNew ? '(સેટઅપ + પહેલો મહિનો)' : '/ મહિનો (Month)'}
+                {isLifetimeSelected ? '(One-Time Lifetime)' : isNew ? '(સેટઅપ + પહેલો મહિનો)' : '/ મહિનો (Month)'}
               </span>
             </div>
           </div>
@@ -223,12 +310,38 @@ export const SubscriptionExpiredLockOverlay: React.FC<SubscriptionExpiredLockOve
           <div className="w-full bg-white dark:bg-slate-900 rounded-xl p-3 border border-slate-200 dark:border-slate-700 mb-3 text-xs space-y-1.5 text-left">
             <div className="font-extrabold text-slate-800 dark:text-slate-200 pb-1 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
               <span>પેમેન્ટ વિગતો (Payment Breakdown):</span>
-              <span className="text-[11px] font-mono text-blue-600 dark:text-blue-400">
-                {isNew ? 'New Shop Tier' : 'Regular Tier'}
+              <span className={`text-[11px] font-mono ${isLifetimeSelected ? 'text-emerald-600 dark:text-emerald-400' : 'text-blue-600 dark:text-blue-400'}`}>
+                {isLifetimeSelected ? 'Lifetime Plan' : isNew ? 'New Shop Tier' : 'Regular Tier'}
               </span>
             </div>
 
-            {isNew ? (
+            {isLifetimeSelected ? (
+              <>
+                <div className="flex items-center justify-between text-slate-600 dark:text-slate-300 text-[11px]">
+                  <span>૧. Lifetime Plan Base Price (One-Time):</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">
+                    ₹{lifetimeBasePrice.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                {adminLifetimeDiscount > 0 && (
+                  <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400 text-[11px] font-semibold">
+                    <span>૨. Admin Special Discount ({currentShop.discountNote || 'Special Offer'}):</span>
+                    <span className="font-mono font-bold">
+                      − ₹{adminLifetimeDiscount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 dark:border-slate-700 font-black text-emerald-900 dark:text-emerald-300 text-xs">
+                  <span>કુલ ચૂકવવાપાત્ર રકમ (Net Lifetime Payable):</span>
+                  <span className="font-mono text-sm text-emerald-600 dark:text-emerald-400">
+                    ₹{lifetimeFinalPayable.toLocaleString('en-IN')}
+                  </span>
+                </div>
+                <div className="pt-1 text-[10px] text-slate-500 dark:text-slate-400 italic">
+                  * એક જ વાર પેમેન્ટ — કોઈ માસિક ચાર્જ કે એક્સપાયરી લોક નહીં.
+                </div>
+              </>
+            ) : isNew ? (
               <>
                 {/* New Shop Breakdown */}
                 <div className="flex items-center justify-between text-slate-600 dark:text-slate-300 text-[11px]">

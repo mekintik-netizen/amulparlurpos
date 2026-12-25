@@ -9,11 +9,11 @@ import { describe, it, expect } from 'vitest';
 import { SUBSCRIPTION_PLANS, Shop, Product, PurchaseBill, SaleBill } from '../src/types/index.ts';
 
 describe('Amul Parlour Subscription & Approval Rules', () => {
-  it('should have Trial (₹0/30d), Basic (₹300/30d), and Pro (₹500/30d) configured', () => {
+  it('should have Trial (₹0/30d), Basic (₹500/30d), and Pro (₹500/30d) configured', () => {
     expect(SUBSCRIPTION_PLANS.TRIAL.price).toBe(0);
     expect(SUBSCRIPTION_PLANS.TRIAL.durationDays).toBe(30);
 
-    expect(SUBSCRIPTION_PLANS.BASIC.price).toBe(300);
+    expect(SUBSCRIPTION_PLANS.BASIC.price).toBe(500);
     expect(SUBSCRIPTION_PLANS.BASIC.durationDays).toBe(30);
 
     expect(SUBSCRIPTION_PLANS.PRO.price).toBe(500);

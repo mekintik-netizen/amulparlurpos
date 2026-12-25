@@ -102,6 +102,8 @@ export const ExcelProductImportModal: React.FC<ExcelProductImportModalProps> = (
       const total = importResult.validRows.length;
 
       // 2. Process each valid row
+      const productsToSave: Product[] = [];
+
       for (let i = 0; i < total; i++) {
         const row = importResult.validRows[i];
         setSaveProgress({ current: i + 1, total });
@@ -131,7 +133,9 @@ export const ExcelProductImportModal: React.FC<ExcelProductImportModalProps> = (
             minStockAlert: row.minStockAlert || matchedProduct.minStockAlert,
             updatedAt: new Date().toISOString()
           };
-          await AppRepository.products.save(updated);
+          productsToSave.push(updated);
+          barcodeMap.set(updated.barcode, updated);
+          nameMap.set(updated.name.trim().toLowerCase(), updated);
           updatedCount++;
         } else {
           // Create new product
@@ -155,12 +159,16 @@ export const ExcelProductImportModal: React.FC<ExcelProductImportModalProps> = (
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
           };
-          await AppRepository.products.save(newProduct);
+          productsToSave.push(newProduct);
           // Update local matching maps so subsequent rows in same spreadsheet can recognize it
           barcodeMap.set(newBarcode, newProduct);
           nameMap.set(newProduct.name.trim().toLowerCase(), newProduct);
           addedCount++;
         }
+      }
+
+      if (productsToSave.length > 0) {
+        await AppRepository.products.saveMany(productsToSave);
       }
 
       onImportComplete({ added: addedCount, updated: updatedCount });

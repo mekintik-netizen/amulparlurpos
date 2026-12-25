@@ -33,6 +33,7 @@ import {
   syncShopToCloud,
   deleteShopFromCloud,
   syncProductToCloud,
+  syncProductsBatchToCloud,
   deleteProductFromCloud,
   syncSaleBillAtomicallyToCloud,
   syncSaleCancellationAtomicallyToCloud,
@@ -149,6 +150,22 @@ export const AppRepository = {
       syncProductToCloud(saved).catch(() => {});
       return saved;
     },
+    saveMany: async (products: Product[]): Promise<Product[]> => {
+      if (!Array.isArray(products) || products.length === 0) return [];
+      if (isBackendConnected()) {
+        const savedList: Product[] = [];
+        for (const product of products) {
+          savedList.push(await AppRepository.products.save(product));
+        }
+        return savedList;
+      }
+      const savedList: Product[] = [];
+      for (const product of products) {
+        savedList.push(await localDb.saveProduct(product));
+      }
+      await syncProductsBatchToCloud(savedList).catch(() => {});
+      return savedList;
+    },
     delete: async (productId: string, shopId?: string): Promise<void> => {
       if (isBackendConnected()) {
         await fetch(`${API_BASE_URL}/api/products/${productId}`, { method: 'DELETE' });
@@ -210,8 +227,8 @@ export const AppRepository = {
     },
     prefillMasterCatalog: async (shopId: string, overwriteExisting = false): Promise<Product[]> => {
       const list = await localDb.prefillMasterAmulCatalogWithZeroStock(shopId, overwriteExisting);
-      // Batch sync products to Firestore in background
-      list.forEach(p => syncProductToCloud(p).catch(() => {}));
+      // Sync master catalog in chunked Firestore writeBatch commits instead of individual setDoc calls
+      syncProductsBatchToCloud(list).catch(() => {});
       return list;
     }
   },

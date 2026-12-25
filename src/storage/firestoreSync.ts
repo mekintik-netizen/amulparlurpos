@@ -149,6 +149,21 @@ export async function deleteShopFromCloud(shopId: string): Promise<void> {
   }
 }
 
+const FIRESTORE_BATCH_CHUNK_SIZE = 450;
+
+async function commitBatchedSetOps(
+  operations: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }>
+): Promise<void> {
+  if (operations.length === 0) return;
+  for (let i = 0; i < operations.length; i += FIRESTORE_BATCH_CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    for (const op of operations.slice(i, i + FIRESTORE_BATCH_CHUNK_SIZE)) {
+      batch.set(op.ref, op.data, { merge: true });
+    }
+    await batch.commit();
+  }
+}
+
 export async function syncProductToCloud(product: Product): Promise<void> {
   try {
     if (!product.shopId) return;
@@ -161,6 +176,14 @@ export async function syncProductToCloud(product: Product): Promise<void> {
     const prodRef = doc(db, 'products', product.id);
     const invRef = doc(db, 'inventory', product.id);
     const shopProdRef = doc(db, 'shops', product.shopId, 'products', product.id);
+    if (typeof writeBatch === 'function') {
+      await commitBatchedSetOps([
+        { ref: prodRef, data: payload },
+        { ref: invRef, data: payload },
+        { ref: shopProdRef, data: payload }
+      ]);
+      return;
+    }
     const results = await Promise.allSettled([
       setDoc(prodRef, payload, { merge: true }),
       setDoc(invRef, payload, { merge: true }),
@@ -171,7 +194,42 @@ export async function syncProductToCloud(product: Product): Promise<void> {
       console.warn('[Firestore] Partial notice syncing product/inventory to cloud:', failed.reason);
     }
   } catch (err) {
-    console.warn('[Firestore] Failed to sync product/inventory to cloud:', err);
+    if (!isTransientNetworkError(err)) {
+      console.warn('[Firestore] Failed to sync product/inventory to cloud:', err);
+    }
+  }
+}
+
+/**
+ * Atomically syncs multiple products (e.g. Excel import or master catalog prefill)
+ * using chunked Firestore `writeBatch()` commits instead of sequential `setDoc` calls.
+ */
+export async function syncProductsBatchToCloud(products: Product[]): Promise<void> {
+  if (!Array.isArray(products) || products.length === 0) return;
+  try {
+    await ensureAnonymousAuth();
+    const nowIso = new Date().toISOString();
+    const operations: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }> = [];
+    const seen = new Set<string>();
+
+    for (const product of products) {
+      if (!product?.id || !product.shopId || seen.has(product.id)) continue;
+      seen.add(product.id);
+      const payload = sanitizeForFirestore({
+        ...product,
+        shopId: product.shopId,
+        updatedAt: product.updatedAt || nowIso
+      });
+      operations.push({ ref: doc(db, 'products', product.id), data: payload });
+      operations.push({ ref: doc(db, 'inventory', product.id), data: payload });
+      operations.push({ ref: doc(db, 'shops', product.shopId, 'products', product.id), data: payload });
+    }
+
+    await commitBatchedSetOps(operations);
+  } catch (err) {
+    if (!isTransientNetworkError(err)) {
+      console.warn('[Firestore] Failed to batch sync products to cloud:', err);
+    }
   }
 }
 
@@ -233,23 +291,25 @@ export async function syncSaleBillAtomicallyToCloud(
     setCloudSyncStatus('syncing');
     await ensureAnonymousAuth();
     const nowIso = new Date().toISOString();
-    const batch = writeBatch(db);
+    const operations: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }> = [];
 
     const salePayload = sanitizeForFirestore({
       ...bill,
       shopId: bill.shopId,
       syncedAt: nowIso
     });
-    batch.set(doc(db, 'sales', bill.id), salePayload, { merge: true });
-    batch.set(doc(db, 'shops', bill.shopId, 'sales', bill.id), salePayload, { merge: true });
+    operations.push({ ref: doc(db, 'sales', bill.id), data: salePayload });
+    operations.push({ ref: doc(db, 'shops', bill.shopId, 'sales', bill.id), data: salePayload });
 
     const productById = new Map<string, Product>();
     for (const p of updatedProducts) {
       if (p?.id) productById.set(p.id, p);
     }
 
+    const seenProductIds = new Set<string>();
     for (const item of bill.items || []) {
-      if (!item.productId) continue;
+      if (!item.productId || seenProductIds.has(item.productId)) continue;
+      seenProductIds.add(item.productId);
       const qty = Number(item.quantity) || 0;
       const latestProd = productById.get(item.productId);
       const stockPayload = latestProd
@@ -264,9 +324,9 @@ export async function syncSaleBillAtomicallyToCloud(
             updatedAt: nowIso
           };
 
-      batch.set(doc(db, 'products', item.productId), stockPayload, { merge: true });
-      batch.set(doc(db, 'inventory', item.productId), stockPayload, { merge: true });
-      batch.set(doc(db, 'shops', bill.shopId, 'products', item.productId), stockPayload, { merge: true });
+      operations.push({ ref: doc(db, 'products', item.productId), data: stockPayload });
+      operations.push({ ref: doc(db, 'inventory', item.productId), data: stockPayload });
+      operations.push({ ref: doc(db, 'shops', bill.shopId, 'products', item.productId), data: stockPayload });
     }
 
     if (upiBankEntry && upiBankEntry.id) {
@@ -275,11 +335,11 @@ export async function syncSaleBillAtomicallyToCloud(
         shopId: bill.shopId,
         syncedAt: nowIso
       });
-      batch.set(doc(db, 'bankEntries', upiBankEntry.id), bankPayload, { merge: true });
-      batch.set(doc(db, 'shops', bill.shopId, 'bankEntries', upiBankEntry.id), bankPayload, { merge: true });
+      operations.push({ ref: doc(db, 'bankEntries', upiBankEntry.id), data: bankPayload });
+      operations.push({ ref: doc(db, 'shops', bill.shopId, 'bankEntries', upiBankEntry.id), data: bankPayload });
     }
 
-    await batch.commit();
+    await commitBatchedSetOps(operations);
     setCloudSyncStatus('synced', nowIso);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `sales/${bill.id}`, { rethrow: false });
@@ -287,7 +347,8 @@ export async function syncSaleBillAtomicallyToCloud(
 }
 
 /**
- * Atomically syncs a cancelled SaleBill, restores product stock, and records any UPI reversal entry.
+ * Atomically syncs a cancelled SaleBill, restores product stock, and records any UPI reversal entry
+ * inside chunked Firestore `writeBatch()` commits.
  */
 export async function syncSaleCancellationAtomicallyToCloud(
   bill: SaleBill,
@@ -299,7 +360,7 @@ export async function syncSaleCancellationAtomicallyToCloud(
     setCloudSyncStatus('syncing');
     await ensureAnonymousAuth();
     const nowIso = new Date().toISOString();
-    const batch = writeBatch(db);
+    const operations: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }> = [];
 
     const salePayload = sanitizeForFirestore({
       ...bill,
@@ -307,16 +368,18 @@ export async function syncSaleCancellationAtomicallyToCloud(
       shopId: bill.shopId,
       syncedAt: nowIso
     });
-    batch.set(doc(db, 'sales', bill.id), salePayload, { merge: true });
-    batch.set(doc(db, 'shops', bill.shopId, 'sales', bill.id), salePayload, { merge: true });
+    operations.push({ ref: doc(db, 'sales', bill.id), data: salePayload });
+    operations.push({ ref: doc(db, 'shops', bill.shopId, 'sales', bill.id), data: salePayload });
 
     const productById = new Map<string, Product>();
     for (const p of restoredProducts) {
       if (p?.id) productById.set(p.id, p);
     }
 
+    const seenProductIds = new Set<string>();
     for (const item of bill.items || []) {
-      if (!item.productId) continue;
+      if (!item.productId || seenProductIds.has(item.productId)) continue;
+      seenProductIds.add(item.productId);
       const qty = Number(item.quantity) || 0;
       const latestProd = productById.get(item.productId);
       const stockPayload = latestProd
@@ -331,9 +394,9 @@ export async function syncSaleCancellationAtomicallyToCloud(
             updatedAt: nowIso
           };
 
-      batch.set(doc(db, 'products', item.productId), stockPayload, { merge: true });
-      batch.set(doc(db, 'inventory', item.productId), stockPayload, { merge: true });
-      batch.set(doc(db, 'shops', bill.shopId, 'products', item.productId), stockPayload, { merge: true });
+      operations.push({ ref: doc(db, 'products', item.productId), data: stockPayload });
+      operations.push({ ref: doc(db, 'inventory', item.productId), data: stockPayload });
+      operations.push({ ref: doc(db, 'shops', bill.shopId, 'products', item.productId), data: stockPayload });
     }
 
     if (reversalBankEntry && reversalBankEntry.id) {
@@ -342,11 +405,11 @@ export async function syncSaleCancellationAtomicallyToCloud(
         shopId: bill.shopId,
         syncedAt: nowIso
       });
-      batch.set(doc(db, 'bankEntries', reversalBankEntry.id), revPayload, { merge: true });
-      batch.set(doc(db, 'shops', bill.shopId, 'bankEntries', reversalBankEntry.id), revPayload, { merge: true });
+      operations.push({ ref: doc(db, 'bankEntries', reversalBankEntry.id), data: revPayload });
+      operations.push({ ref: doc(db, 'shops', bill.shopId, 'bankEntries', reversalBankEntry.id), data: revPayload });
     }
 
-    await batch.commit();
+    await commitBatchedSetOps(operations);
     setCloudSyncStatus('synced', nowIso);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `sales/${bill.id}`, { rethrow: false });
@@ -590,14 +653,7 @@ export async function syncPurchaseBillAtomicallyToCloud(
       operations.push({ ref: doc(db, 'shops', purchase.shopId, 'suppliers', updatedSupplier.id), data: supPayload });
     }
 
-    const CHUNK_SIZE = 450;
-    for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
-      const batch = writeBatch(db);
-      for (const op of operations.slice(i, i + CHUNK_SIZE)) {
-        batch.set(op.ref, op.data, { merge: true });
-      }
-      await batch.commit();
-    }
+    await commitBatchedSetOps(operations);
     setCloudSyncStatus('synced', nowIso);
   } catch (err) {
     if (!isTransientNetworkError(err)) {
@@ -687,9 +743,14 @@ export async function fetchPurchasesFromCloud(
       return query(base, where('shopId', '==', shopId));
     };
 
+    const buildSubFallback = () => {
+      const base = collection(db, 'shops', shopId, 'purchases');
+      return typeof limit === 'function' ? query(base, limit(safeLimit)) : base;
+    };
+
     const [rootRes, subRes] = await Promise.allSettled([
       getDocs(buildRootQuery()),
-      getDocs(buildSubQuery()).catch(() => getDocs(collection(db, 'shops', shopId, 'purchases')))
+      getDocs(buildSubQuery()).catch(() => getDocs(buildSubFallback()))
     ]);
 
     const byId = new Map<string, PurchaseBill>();
@@ -760,10 +821,13 @@ export async function fetchSalesFromCloud(
         ? query(collection(db, 'sales'), where('shopId', '==', shopId), limit(safeLimit))
         : query(collection(db, 'sales'), where('shopId', '==', shopId));
 
+    const subSalesFallback = typeof limit === 'function' ? query(subSalesCol, limit(safeLimit)) : subSalesCol;
+    const subBillsFallback = typeof limit === 'function' ? query(subBillsCol, limit(safeLimit)) : subBillsCol;
+
     const results = await Promise.allSettled([
       getDocs(rootSalesQ),
-      getDocs(subSalesQ).catch(() => getDocs(subSalesCol)),
-      getDocs(subBillsQ).catch(() => getDocs(subBillsCol))
+      getDocs(subSalesQ).catch(() => getDocs(subSalesFallback)),
+      getDocs(subBillsQ).catch(() => getDocs(subBillsFallback))
     ]);
 
     const byId = new Map<string, SaleBill>();
@@ -854,10 +918,14 @@ export interface CloudShopSyncSummary {
  */
 export async function syncAllShopDataFromCloud(
   shopOrId: Shop | string,
-  options?: { forceReconnect?: boolean }
+  options?: { forceReconnect?: boolean; historyLimit?: number }
 ): Promise<CloudShopSyncSummary> {
   const syncedAt = new Date().toISOString();
   const baseShopId = typeof shopOrId === 'string' ? shopOrId : shopOrId.id;
+  const safeLimit = Math.max(
+    10,
+    Math.min(2000, Math.round(options?.historyLimit || DEFAULT_HISTORY_QUERY_LIMIT))
+  );
   const emptySummary: CloudShopSyncSummary = {
     shopId: baseShopId,
     shopSynced: false,
@@ -928,24 +996,40 @@ export async function syncAllShopDataFromCloud(
       }
     }
 
-    // Build all original path queries (read-only)
+    const hasOrderAndLimit = typeof orderBy === 'function' && typeof limit === 'function';
+    const hasLimit = typeof limit === 'function';
+    const boundedWhere = (colName: string, field: string, value: string, maxDocs = safeLimit) =>
+      hasLimit
+        ? query(collection(db, colName), where(field, '==', value), limit(maxDocs))
+        : query(collection(db, colName), where(field, '==', value));
+    const boundedSubCol = (subColName: string, orderField: string, maxDocs = safeLimit) => {
+      const colRef = collection(db, 'shops', shopId, subColName);
+      if (hasOrderAndLimit) {
+        return getDocs(query(colRef, orderBy(orderField, 'desc'), limit(maxDocs))).catch(() =>
+          getDocs(query(colRef, limit(maxDocs)))
+        );
+      }
+      return getDocs(hasLimit ? query(colRef, limit(maxDocs)) : colRef);
+    };
+
+    // Build all original path queries (read-only, strictly shopId-scoped & bounded to 100 recent history docs)
     const purchaseQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
-      getDocs(query(collection(db, 'purchases'), where('shopId', '==', shopId))),
-      getDocs(collection(db, 'shops', shopId, 'purchases'))
+      getDocs(boundedWhere('purchases', 'shopId', shopId)),
+      boundedSubCol('purchases', 'purchaseDate')
     ];
     const saleQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
-      getDocs(query(collection(db, 'sales'), where('shopId', '==', shopId))),
-      getDocs(collection(db, 'shops', shopId, 'sales')),
-      getDocs(collection(db, 'shops', shopId, 'bills')),
-      getDocs(query(collection(db, 'bills'), where('shopId', '==', shopId)))
+      getDocs(boundedWhere('sales', 'shopId', shopId)),
+      boundedSubCol('sales', 'date'),
+      boundedSubCol('bills', 'date'),
+      getDocs(boundedWhere('bills', 'shopId', shopId))
     ];
     for (const code of altShopCodes) {
-      purchaseQueries.push(getDocs(query(collection(db, 'purchases'), where('shopId', '==', code))));
-      saleQueries.push(getDocs(query(collection(db, 'sales'), where('shopId', '==', code))));
+      purchaseQueries.push(getDocs(boundedWhere('purchases', 'shopId', code)));
+      saleQueries.push(getDocs(boundedWhere('sales', 'shopId', code)));
     }
     for (const mobile of mobileVariants) {
-      purchaseQueries.push(getDocs(query(collection(db, 'purchases'), where('shopMobile', '==', mobile))));
-      saleQueries.push(getDocs(query(collection(db, 'sales'), where('shopMobile', '==', mobile))));
+      purchaseQueries.push(getDocs(boundedWhere('purchases', 'shopMobile', mobile)));
+      saleQueries.push(getDocs(boundedWhere('sales', 'shopMobile', mobile)));
     }
 
     const productQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
@@ -960,18 +1044,19 @@ export async function syncAllShopDataFromCloud(
       getDocs(collection(db, 'shops', shopId, 'suppliers'))
     ];
 
+    const ledgerLimit = Math.max(safeLimit, 200);
     const khataQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
-      getDocs(collection(db, 'shops', shopId, 'khata'))
+      boundedSubCol('khata', 'date', ledgerLimit)
     ];
 
     const expenseQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
-      getDocs(query(collection(db, 'expenses'), where('shopId', '==', shopId))),
-      getDocs(collection(db, 'shops', shopId, 'expenses'))
+      getDocs(boundedWhere('expenses', 'shopId', shopId, ledgerLimit)),
+      boundedSubCol('expenses', 'date', ledgerLimit)
     ];
 
     const bankQueries: Array<Promise<Awaited<ReturnType<typeof getDocs>>>> = [
-      getDocs(query(collection(db, 'bankEntries'), where('shopId', '==', shopId))),
-      getDocs(collection(db, 'shops', shopId, 'bankEntries'))
+      getDocs(boundedWhere('bankEntries', 'shopId', shopId, ledgerLimit)),
+      boundedSubCol('bankEntries', 'date', ledgerLimit)
     ];
 
     const [
@@ -1312,7 +1397,7 @@ export function startShopRealtimeSync(
         markShopCollectionLoadedFromCloud(shopId, 'shop');
         if (snap.exists()) {
           const remoteShop = normalizeRemoteShop(snap.data() as Record<string, any>, snap.id);
-          const signature = `${remoteShop.updatedAt || ''}|${remoteShop.subscriptionStatus || ''}|${remoteShop.subscriptionPlanId || ''}|${remoteShop.name || ''}|${remoteShop.crateBalance ?? ''}`;
+          const signature = `${remoteShop.updatedAt || ''}|${remoteShop.subscriptionStatus || ''}|${remoteShop.subscriptionPlanId || ''}|${remoteShop.planType || ''}|${remoteShop.isLifetime ? '1' : '0'}|${remoteShop.discountAmount ?? ''}|${remoteShop.finalAmount ?? ''}|${remoteShop.planEndDate || remoteShop.subscriptionExpiryDate || ''}|${remoteShop.name || ''}|${remoteShop.crateBalance ?? ''}`;
           if (signature === lastShopSnapshotSignature) {
             return;
           }
@@ -1508,8 +1593,11 @@ export function startShopRealtimeSync(
       }, (err) => handleFirestoreListenerError('Shop bills', err));
       unsubscribers.push(unsubShopBills);
 
-      // 4. Listen for Expenses Updates (including remote deletions)
-      const expensesQuery = query(collection(db, 'expenses'), where('shopId', '==', shopId));
+      // 4. Listen for Recent Expenses Updates (strictly shopId-scoped & bounded for Spark quota efficiency)
+      const expensesQuery =
+        typeof limit === 'function'
+          ? query(collection(db, 'expenses'), where('shopId', '==', shopId), limit(DEFAULT_HISTORY_QUERY_LIMIT * 2))
+          : query(collection(db, 'expenses'), where('shopId', '==', shopId));
       const unsubExpenses = onSnapshot(expensesQuery, async (snapshot) => {
         if (isEmptyCacheOnlySnapshot(snapshot)) return;
         markShopCollectionLoadedFromCloud(shopId, 'expenses');
@@ -1542,8 +1630,11 @@ export function startShopRealtimeSync(
       }, (err) => handleFirestoreListenerError('Expenses', err));
       unsubscribers.push(unsubExpenses);
 
-      // 5. Listen for Bank Statement Entries (including remote deletions)
-      const bankQuery = query(collection(db, 'bankEntries'), where('shopId', '==', shopId));
+      // 5. Listen for Recent Bank Statement Entries (strictly shopId-scoped & bounded)
+      const bankQuery =
+        typeof limit === 'function'
+          ? query(collection(db, 'bankEntries'), where('shopId', '==', shopId), limit(DEFAULT_HISTORY_QUERY_LIMIT * 2))
+          : query(collection(db, 'bankEntries'), where('shopId', '==', shopId));
       const unsubBank = onSnapshot(bankQuery, async (snapshot) => {
         if (isEmptyCacheOnlySnapshot(snapshot)) return;
         markShopCollectionLoadedFromCloud(shopId, 'bankEntries');
@@ -2115,11 +2206,22 @@ export async function saveDayCloseToCloud(record: DayCloseRecord): Promise<DayCl
   return fullRecord;
 }
 
-export async function getDayCloseHistoryFromCloud(shopId: string): Promise<DayCloseRecord[]> {
+export async function getDayCloseHistoryFromCloud(
+  shopId: string,
+  limitCount: number = DEFAULT_HISTORY_QUERY_LIMIT
+): Promise<DayCloseRecord[]> {
   if (!shopId) return [];
   try {
     await ensureAnonymousAuth();
-    const snap = await getDocs(collection(db, 'shops', shopId, 'dayClose'));
+    const safeLimit = Math.max(10, Math.min(365, Math.round(limitCount || DEFAULT_HISTORY_QUERY_LIMIT)));
+    const colRef = collection(db, 'shops', shopId, 'dayClose');
+    const q =
+      typeof orderBy === 'function' && typeof limit === 'function'
+        ? query(colRef, orderBy('date', 'desc'), limit(safeLimit))
+        : colRef;
+    const snap = await getDocs(q).catch(() =>
+      getDocs(typeof limit === 'function' ? query(colRef, limit(safeLimit)) : colRef)
+    );
     const list: DayCloseRecord[] = [];
     snap.forEach((docSnap) => {
       const data = docSnap.data() as DayCloseRecord;

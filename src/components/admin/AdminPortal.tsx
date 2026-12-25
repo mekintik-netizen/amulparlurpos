@@ -47,7 +47,15 @@ import {
   Edit3,
   History
 } from 'lucide-react';
-import { Shop, ShopApprovalStatus, SubscriptionPlanId, SubscriptionStatus, SUBSCRIPTION_PLANS } from '../../types/index.ts';
+import {
+  Shop,
+  ShopApprovalStatus,
+  ShopPlanTier,
+  SubscriptionPlanId,
+  SubscriptionStatus,
+  PLAN_PRICING,
+  SUBSCRIPTION_PLANS
+} from '../../types/index.ts';
 import { AppRepository } from '../../storage/repositories.ts';
 import { AuthSession, canUserCreateShops, isMasterAdminInitialized, registerShopCashierAccount, adminResetShopPassword, clearActiveSession, generateSalt, hashPasswordWithSalt } from '../../storage/auth.ts';
 import {
@@ -55,7 +63,11 @@ import {
   activateOneMonthSubscription,
   renewShopSubscription,
   correctShopPlanPreservingExpiry,
-  getShopPlanDisplayInfo
+  applyShopPlanTopUp,
+  computePlanPricing,
+  getShopPlanDisplayInfo,
+  getShopPlanTier,
+  isNewShop
 } from '../../storage/subscription.ts';
 import { getAdminAuthConfig, updateAdminAuthConfig, subscribeToAdminAuthConfig, AdminAuthConfig } from '../../storage/firebase.ts';
 import { startAdminShopsRealtimeSync, syncShopToCloud } from '../../storage/firestoreSync.ts';
@@ -111,9 +123,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [quickVerifyShop, setQuickVerifyShop] = useState<Shop | null>(null);
   const [selectedPlanForQuickVerify, setSelectedPlanForQuickVerify] = useState<SubscriptionPlanId>('TRIAL');
 
-  // Edit Plan Modal (Strictly Preserves Existing Start Date, Expiry Date & Remaining Days)
+  // Edit Plan / Top-Up Modal (Trial | Monthly | Lifetime with discount & topUpHistory)
   const [editPlanShop, setEditPlanShop] = useState<Shop | null>(null);
   const [selectedCorrectedPlanId, setSelectedCorrectedPlanId] = useState<SubscriptionPlanId>('TRIAL');
+  const [selectedPlanTier, setSelectedPlanTier] = useState<ShopPlanTier>('trial');
+  const [isMonthlyFirstTime, setIsMonthlyFirstTime] = useState(false);
+  const [planDiscountInput, setPlanDiscountInput] = useState<string>('0');
+  const [planDiscountNote, setPlanDiscountNote] = useState<string>('');
   const [isSavingEditedPlan, setIsSavingEditedPlan] = useState(false);
   const [editPlanError, setEditPlanError] = useState<string | null>(null);
 
@@ -619,22 +635,41 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     try {
       const now = new Date().toISOString();
       const plan = SUBSCRIPTION_PLANS[selectedPlanForQuickVerify];
-      const expiryDate = new Date(Date.now() + plan.durationDays * 24 * 60 * 60 * 1000).toISOString();
+      const isLifetime = selectedPlanForQuickVerify === 'LIFETIME';
+      const expiryDate = isLifetime
+        ? undefined
+        : new Date(Date.now() + plan.durationDays * 24 * 60 * 60 * 1000).toISOString();
 
-      const updatedShop: Shop = {
-        ...quickVerifyShop,
-        subscriptionPlanId: selectedPlanForQuickVerify,
-        subscriptionStatus: 'ACTIVE',
-        approvalStatus: 'APPROVED',
-        ownerIdVerified: true,
-        ownerVerifiedAt: now,
-        verifiedByAdmin: currentUser?.username || 'admin',
-        subscriptionStartDate: now,
-        subscriptionExpiryDate: expiryDate,
-        updatedAt: now
-      };
+      const updatedShop: Shop = isLifetime
+        ? applyShopPlanTopUp(quickVerifyShop, {
+            planType: 'lifetime',
+            discountAmount: 0,
+            discountNote: 'Lifetime Activation',
+            recordTopUp: true,
+            adminUsername: currentUser?.username || 'admin',
+            nowIso: now
+          })
+        : {
+            ...quickVerifyShop,
+            subscriptionPlanId: selectedPlanForQuickVerify,
+            planType: selectedPlanForQuickVerify === 'TRIAL' ? 'trial' : 'monthly',
+            isTrial: selectedPlanForQuickVerify === 'TRIAL',
+            isLifetime: false,
+            subscriptionStatus: 'ACTIVE',
+            status: 'active',
+            approvalStatus: 'APPROVED',
+            ownerIdVerified: true,
+            ownerVerifiedAt: now,
+            verifiedByAdmin: currentUser?.username || 'admin',
+            subscriptionStartDate: now,
+            planStartDate: now,
+            subscriptionExpiryDate: expiryDate,
+            planEndDate: expiryDate,
+            updatedAt: now
+          };
 
       await AppRepository.shops.save(updatedShop);
+      await syncShopToCloud(updatedShop);
       await loadShops();
       if (onShopsUpdated) onShopsUpdated();
       setQuickVerifyShop(null);
@@ -643,19 +678,66 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
-  // Edit Plan Action — Strictly Preserves Existing Start Date, Expiry Date & Remaining Days
-  const handleSaveEditedPlan = async (e: React.FormEvent) => {
+  // Edit Plan / Top-Up Action
+  // - Switching between Trial <-> Monthly without topping up strictly preserves existing dates & remaining days.
+  // - Lifetime Top-Up applies base price ₹10,000 minus discount, removes monthly lock, and appends to topUpHistory.
+  const handleSaveEditedPlan = async (e: React.FormEvent, opts?: { extendMonthly30Days?: boolean }) => {
     e.preventDefault();
     if (!editPlanShop) return;
 
     setEditPlanError(null);
     setIsSavingEditedPlan(true);
     try {
-      const updatedShop = correctShopPlanPreservingExpiry(
-        editPlanShop,
-        selectedCorrectedPlanId,
-        currentUser?.username || 'admin'
-      );
+      const parsedDiscount = Math.max(0, Number(planDiscountInput) || 0);
+      const adminUsername = currentUser?.username || 'admin';
+      let updatedShop: Shop;
+
+      if (selectedPlanTier === 'lifetime') {
+        updatedShop = applyShopPlanTopUp(editPlanShop, {
+          planType: 'lifetime',
+          discountAmount: parsedDiscount,
+          discountNote: planDiscountNote.trim() || (parsedDiscount === PLAN_PRICING.LIFETIME_DEFAULT_SPECIAL_DISCOUNT ? 'Special Offer' : ''),
+          recordTopUp: true,
+          adminUsername
+        });
+      } else if (opts?.extendMonthly30Days && selectedPlanTier === 'monthly') {
+        updatedShop = applyShopPlanTopUp(editPlanShop, {
+          planType: 'monthly',
+          isFirstMonthMonthly: isMonthlyFirstTime,
+          discountAmount: parsedDiscount,
+          discountNote: planDiscountNote.trim(),
+          extendMonthlyByDays: 30,
+          recordTopUp: true,
+          adminUsername
+        });
+      } else {
+        // Switching between trial and monthly WITHOUT topping up: strictly preserve start/expiry/remaining days
+        const targetPlanId: SubscriptionPlanId =
+          selectedPlanTier === 'trial'
+            ? 'TRIAL'
+            : selectedCorrectedPlanId === 'PRO'
+            ? 'PRO'
+            : 'BASIC';
+        const preserved = correctShopPlanPreservingExpiry(
+          editPlanShop,
+          targetPlanId,
+          adminUsername
+        );
+        const pricing = computePlanPricing({
+          planType: selectedPlanTier,
+          isFirstMonthMonthly: selectedPlanTier === 'monthly' ? isMonthlyFirstTime : false,
+          discountAmount: parsedDiscount
+        });
+        updatedShop = {
+          ...preserved,
+          planType: selectedPlanTier,
+          isLifetime: false,
+          basePrice: pricing.basePrice,
+          discountAmount: pricing.discountAmount,
+          finalAmount: pricing.finalAmount,
+          discountNote: planDiscountNote.trim()
+        };
+      }
 
       await AppRepository.shops.save(updatedShop);
       await syncShopToCloud(updatedShop);
@@ -664,13 +746,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
       const nextDisplay = getShopPlanDisplayInfo(updatedShop);
       const subInfo = isShopSubscriptionActive(updatedShop);
-      setToastMessage(
-        `Plan updated to ${nextDisplay.fullLabel} for ${updatedShop.name} (${updatedShop.shopCode}) — Expiry Date (${subInfo.formattedExpiryDate || 'Preserved'}) unchanged.`
-      );
+      if (selectedPlanTier === 'lifetime') {
+        setToastMessage(
+          `Lifetime Plan Active for ${updatedShop.name} (${updatedShop.shopCode}) — Final Payable: ₹${(updatedShop.finalAmount ?? PLAN_PRICING.LIFETIME_BASE_PRICE).toLocaleString('en-IN')}${(updatedShop.discountAmount || 0) > 0 ? ` (₹${updatedShop.discountAmount!.toLocaleString('en-IN')} off)` : ''}.`
+        );
+      } else if (opts?.extendMonthly30Days) {
+        setToastMessage(
+          `Monthly Top-Up (+30 Days) applied for ${updatedShop.name} (${updatedShop.shopCode}) — Amount: ₹${(updatedShop.finalAmount ?? 500).toLocaleString('en-IN')} · Expiry: ${subInfo.formattedExpiryDate || 'Active'}.`
+        );
+      } else {
+        setToastMessage(
+          `Plan updated to ${nextDisplay.fullLabel} for ${updatedShop.name} (${updatedShop.shopCode}) — Expiry Date (${subInfo.formattedExpiryDate || 'Preserved'}) unchanged.`
+        );
+      }
       setTimeout(() => setToastMessage(null), 5000);
       setEditPlanShop(null);
     } catch (err: any) {
-      setEditPlanError(err?.message || 'Failed to save corrected plan.');
+      setEditPlanError(err?.message || 'Failed to save plan update.');
     } finally {
       setIsSavingEditedPlan(false);
     }
@@ -1324,7 +1416,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                             <div className="inline-flex flex-col items-center">
                               <span
                                 className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                                  planInfo.isTrial
+                                  planInfo.isLifetime
+                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                    : planInfo.isTrial
                                     ? 'bg-sky-50 text-sky-700 border-sky-200'
                                     : 'bg-indigo-50 text-indigo-700 border-indigo-200'
                                 }`}
@@ -1332,11 +1426,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 {planInfo.shortBadge}
                               </span>
                               <div className="font-bold text-slate-700 text-[11px] mt-0.5">
-                                {planInfo.planId}
+                                {planInfo.isLifetime
+                                  ? `₹${(shop.finalAmount ?? PLAN_PRICING.LIFETIME_BASE_PRICE).toLocaleString('en-IN')}`
+                                  : planInfo.isTrial
+                                  ? '1 Month Trial'
+                                  : 'Monthly'}
                               </div>
-                              <div className="text-[10px] text-slate-400 capitalize">
-                                {shop.subscriptionStatus?.toLowerCase() || 'active'}
-                              </div>
+                              {planInfo.isLifetime && (shop.discountAmount || 0) > 0 ? (
+                                <div className="text-[10px] text-emerald-700 font-semibold">
+                                  {shop.discountNote || `₹${shop.discountAmount!.toLocaleString('en-IN')} Off`}
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-400 capitalize">
+                                  {shop.subscriptionStatus?.toLowerCase() || 'active'}
+                                </div>
+                              )}
                             </div>
                           );
                         })()}
@@ -1363,6 +1467,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       <td className="py-3 px-3 text-center">
                         {(() => {
                           const sub = isShopSubscriptionActive(shop);
+                          if (sub.isLifetime) {
+                            return (
+                              <div className="inline-flex flex-col items-center">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-800 text-[11px] font-extrabold">
+                                  <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                                  Lifetime Active
+                                </span>
+                                <span className="text-[10px] text-emerald-700 font-semibold mt-0.5">
+                                  No monthly expiry
+                                </span>
+                              </div>
+                            );
+                          }
                           if (sub.isActive) {
                             return (
                               <div className="inline-flex flex-col items-center">
@@ -1391,24 +1508,33 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </td>
                       <td className="py-3 px-3 text-right">
                         <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {/* Dedicated 30-Day Renewal Button */}
-                          <button
-                            onClick={() => handleRenewSubscription(shop)}
-                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1 shadow-xs"
-                            title="Renew and extend subscription access by 30 days"
-                          >
-                            <RefreshCw className="w-3 h-3 text-emerald-100" />
-                            <span>Renew (+30 Days)</span>
-                          </button>
+                          {/* Dedicated 30-Day Renewal Button (hidden for Lifetime Active shops) */}
+                          {getShopPlanTier(shop) !== 'lifetime' && (
+                            <button
+                              onClick={() => handleRenewSubscription(shop)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1 shadow-xs"
+                              title="Renew and extend subscription access by 30 days"
+                            >
+                              <RefreshCw className="w-3 h-3 text-emerald-100" />
+                              <span>Renew (+30 Days)</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
+                              const tier = getShopPlanTier(shop);
                               setEditPlanShop(shop);
-                              setSelectedCorrectedPlanId(shop.subscriptionPlanId || 'TRIAL');
+                              setSelectedPlanTier(tier);
+                              setSelectedCorrectedPlanId(
+                                tier === 'lifetime' ? 'LIFETIME' : tier === 'trial' ? 'TRIAL' : (shop.subscriptionPlanId === 'PRO' ? 'PRO' : 'BASIC')
+                              );
+                              setIsMonthlyFirstTime(tier === 'monthly' && isNewShop(shop));
+                              setPlanDiscountInput(String(shop.discountAmount ?? 0));
+                              setPlanDiscountNote(shop.discountNote || '');
                               setEditPlanError(null);
                             }}
                             className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1 shadow-2xs"
-                            title="Edit subscription plan type without changing expiry date or remaining days"
+                            title="Edit subscription plan, apply Lifetime Top-Up or special discount"
                           >
                             <Edit3 className="w-3 h-3 text-indigo-600" />
                             <span>Edit Plan</span>
@@ -1538,7 +1664,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         </div>
       )}
 
-      {/* Edit Plan Modal — Preserves Existing Start Date, Expiry Date & Remaining Days */}
+      {/* Edit Plan / Top-Up Modal — Trial, Monthly (+30 Days Top-Up), and Lifetime (₹10,000 w/ Special Discount) */}
       {editPlanShop && (() => {
         const currentPlanInfo = getShopPlanDisplayInfo(editPlanShop);
         const subStatus = isShopSubscriptionActive(editPlanShop);
@@ -1551,11 +1677,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             })
           : 'Not set';
         const recentHistory = [...(editPlanShop.planHistory || [])].reverse().slice(0, 3);
-        const isUnchanged = selectedCorrectedPlanId === (editPlanShop.subscriptionPlanId || 'TRIAL');
+        const recentTopUps = [...(editPlanShop.topUpHistory || [])].reverse().slice(0, 4);
+        const parsedDiscount = Math.max(0, Number(planDiscountInput) || 0);
+        const livePricing = computePlanPricing({
+          planType: selectedPlanTier,
+          isFirstMonthMonthly: selectedPlanTier === 'monthly' ? isMonthlyFirstTime : false,
+          discountAmount: parsedDiscount
+        });
+        const isSpecial2kActive =
+          selectedPlanTier === 'lifetime' &&
+          livePricing.discountAmount === PLAN_PRICING.LIFETIME_DEFAULT_SPECIAL_DISCOUNT;
 
         return (
           <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-            <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full p-6 my-8 animate-in fade-in zoom-in-95 duration-200">
+            <div className="bg-white rounded-3xl shadow-2xl max-w-xl w-full p-6 my-8 animate-in fade-in zoom-in-95 duration-200 max-h-[92vh] overflow-y-auto">
               <div className="flex items-start justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2.5">
                   <div className="w-9 h-9 rounded-2xl bg-indigo-50 border border-indigo-200 flex items-center justify-center shrink-0">
@@ -1563,10 +1698,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                   <div>
                     <h3 className="font-extrabold text-base text-slate-900">
-                      Edit Plan (પ્લાન સુધારો)
+                      Edit Plan (પ્લાન સુધારો) / Top-Up
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      Correct subscription plan type without resetting remaining days
+                      Manage Free Trial, Monthly (+30 Days Top-Up), or Lifetime Plan with discounts
                     </p>
                   </div>
                 </div>
@@ -1580,7 +1715,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </button>
               </div>
 
-              <form onSubmit={handleSaveEditedPlan} className="space-y-4">
+              <form onSubmit={(e) => handleSaveEditedPlan(e)} className="space-y-4">
                 {/* Read-only Shop Identity */}
                 <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1600,7 +1735,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </div>
                     <span
                       className={`inline-flex items-center gap-1 mt-1 px-2.5 py-1 rounded-full text-xs font-bold border ${
-                        currentPlanInfo.isTrial
+                        currentPlanInfo.isLifetime
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : currentPlanInfo.isTrial
                           ? 'bg-sky-50 text-sky-800 border-sky-200'
                           : 'bg-indigo-50 text-indigo-800 border-indigo-200'
                       }`}
@@ -1615,10 +1752,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-extrabold text-amber-900 flex items-center gap-1.5">
                       <Lock className="w-3.5 h-3.5 text-amber-700" />
-                      Preserved Subscription Timeline
+                      Current Subscription Timeline
                     </span>
                     <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
-                      Locked · Unchanged
+                      {subStatus.isLifetime ? 'Lifetime · Never Expires' : 'Preserved unless Topped Up'}
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-2">
@@ -1631,7 +1768,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <div className="bg-white/90 rounded-xl p-2.5 border border-amber-200/70">
                       <div className="text-[10px] font-semibold text-slate-500">Expiry Date</div>
                       <div className="text-xs font-mono font-bold text-slate-900 mt-0.5">
-                        {subStatus.formattedExpiryDate || 'Not activated'}
+                        {subStatus.isLifetime ? 'Never Expires' : (subStatus.formattedExpiryDate || 'Not activated')}
                       </div>
                     </div>
                     <div className="bg-white/90 rounded-xl p-2.5 border border-amber-200/70">
@@ -1641,50 +1778,269 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           subStatus.isActive ? 'text-emerald-700' : 'text-rose-700'
                         }`}
                       >
-                        {subStatus.isActive ? `${subStatus.daysRemaining} Days` : '0 Days (Expired)'}
+                        {subStatus.isLifetime
+                          ? 'Lifetime Active'
+                          : subStatus.isActive
+                          ? `${subStatus.daysRemaining} Days`
+                          : '0 Days (Expired)'}
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Select Corrected Plan Dropdown */}
+                {/* Plan Tier Selector (3 Coexisting Options) */}
                 <div>
                   <label
                     htmlFor="admin-edit-plan-select"
                     className="block text-xs font-bold text-slate-800 mb-1.5"
                   >
-                    Select Corrected Plan
+                    Select Plan Tier (3 Coexisting Options)
                   </label>
                   <select
                     id="admin-edit-plan-select"
-                    value={selectedCorrectedPlanId}
-                    onChange={(e) => setSelectedCorrectedPlanId(e.target.value as SubscriptionPlanId)}
+                    value={selectedPlanTier}
+                    onChange={(e) => {
+                      const nextTier = e.target.value as ShopPlanTier;
+                      setSelectedPlanTier(nextTier);
+                      if (nextTier === 'trial') {
+                        setSelectedCorrectedPlanId('TRIAL');
+                        setPlanDiscountInput('0');
+                      } else if (nextTier === 'monthly') {
+                        setSelectedCorrectedPlanId(editPlanShop.subscriptionPlanId === 'PRO' ? 'PRO' : 'BASIC');
+                        setIsMonthlyFirstTime(isNewShop(editPlanShop));
+                        setPlanDiscountInput('0');
+                      } else {
+                        setSelectedCorrectedPlanId('LIFETIME');
+                        setPlanDiscountInput(
+                          String(editPlanShop.basePrice === PLAN_PRICING.LIFETIME_BASE_PRICE ? (editPlanShop.discountAmount ?? 0) : 0)
+                        );
+                      }
+                    }}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
                   >
-                    <option value="TRIAL">
-                      Free Trial — {SUBSCRIPTION_PLANS.TRIAL.name} (₹{SUBSCRIPTION_PLANS.TRIAL.price})
+                    <option value="trial">
+                      1 Month Free Trial (₹0 — 30 Days)
                     </option>
-                    <option value="BASIC">
-                      Paid Plan — {SUBSCRIPTION_PLANS.BASIC.name} (₹{SUBSCRIPTION_PLANS.BASIC.price} / Monthly)
+                    <option value="monthly">
+                      Monthly Plan (₹500/month — First month ₹3,000 with ₹2,500 setup)
                     </option>
-                    <option value="PRO">
-                      Paid Plan — {SUBSCRIPTION_PLANS.PRO.name} (₹{SUBSCRIPTION_PLANS.PRO.price} / Monthly)
+                    <option value="lifetime">
+                      Lifetime Top-Up (₹10,000 One-Time — No Monthly Expiry)
                     </option>
                   </select>
                 </div>
 
-                {/* Exact Gujarati Confirmation Notice Badge */}
-                <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2.5">
-                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  <span className="font-semibold leading-relaxed">
-                    નોંધ: આ ફેરફારથી ફક્ત પ્લાનનો પ્રકાર બદલાશે — બાકી રહેલા દિવસોની ગણતરી (Expiry Date) માં કોઈ ફેરફાર થશે નહીં.
-                  </span>
+                {/* Monthly Plan Specific Controls */}
+                {selectedPlanTier === 'monthly' && (
+                  <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-indigo-900">
+                        Monthly Billing Mode
+                      </span>
+                      <div className="inline-flex rounded-xl border border-indigo-200 bg-white p-0.5 text-[11px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => setIsMonthlyFirstTime(false)}
+                          className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                            !isMonthlyFirstTime ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          Renewal ₹500
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsMonthlyFirstTime(true)}
+                          className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                            isMonthlyFirstTime ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          1st Month ₹3,000
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Custom Discount (₹)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={livePricing.basePrice}
+                          value={planDiscountInput}
+                          onChange={(e) => setPlanDiscountInput(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900"
+                          placeholder="0"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Discount / Top-Up Note
+                        </label>
+                        <input
+                          type="text"
+                          value={planDiscountNote}
+                          onChange={(e) => setPlanDiscountNote(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900"
+                          placeholder="e.g. Monthly Renewal"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isSavingEditedPlan}
+                      onClick={(e) => handleSaveEditedPlan(e as unknown as React.FormEvent, { extendMonthly30Days: true })}
+                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer shadow-xs disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>+30 Days Monthly Top-Up (₹{livePricing.finalAmount.toLocaleString('en-IN')})</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Lifetime Top-Up Specific Controls */}
+                {selectedPlanTier === 'lifetime' && (
+                  <div className="p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                        Lifetime Top-Up Special Discount
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSpecial2kActive) {
+                            setPlanDiscountInput('0');
+                            setPlanDiscountNote('');
+                          } else {
+                            setPlanDiscountInput(String(PLAN_PRICING.LIFETIME_DEFAULT_SPECIAL_DISCOUNT));
+                            if (!planDiscountNote.trim()) {
+                              setPlanDiscountNote('Special Offer');
+                            }
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold border transition cursor-pointer ${
+                          isSpecial2kActive
+                            ? 'bg-emerald-700 text-white border-emerald-800 shadow-xs'
+                            : 'bg-white text-emerald-800 border-emerald-400 hover:bg-emerald-100'
+                        }`}
+                      >
+                        {isSpecial2kActive ? '✓ ' : ''}Apply ₹2,000 Special Discount (Final: ₹8,000)
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                          Custom Discount Amount (₹)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={PLAN_PRICING.LIFETIME_BASE_PRICE}
+                          value={planDiscountInput}
+                          onChange={(e) => setPlanDiscountInput(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          placeholder="e.g. 500, 1000, 2000"
+                        />
+                        <div className="flex items-center gap-1.5 mt-1.5">
+                          {[0, 500, 1000, 2000].map((amt) => (
+                            <button
+                              key={amt}
+                              type="button"
+                              onClick={() => setPlanDiscountInput(String(amt))}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition ${
+                                livePricing.discountAmount === amt
+                                  ? 'bg-emerald-600 text-white border-emerald-700'
+                                  : 'bg-white text-slate-600 border-slate-200 hover:border-emerald-300'
+                              }`}
+                            >
+                              {amt === 0 ? 'None' : `₹${amt}`}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-emerald-900 mb-1">
+                          Discount Note (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={planDiscountNote}
+                          onChange={(e) => setPlanDiscountNote(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          placeholder="e.g. Special Offer, Launch Discount"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Live Pricing Summary */}
+                <div className="p-3.5 rounded-2xl bg-slate-900 text-white grid grid-cols-3 gap-2 text-center">
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-semibold uppercase">Base Price</div>
+                    <div className="text-sm font-mono font-extrabold mt-0.5">
+                      ₹{livePricing.basePrice.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-semibold uppercase">Discount</div>
+                    <div className="text-sm font-mono font-extrabold text-amber-300 mt-0.5">
+                      − ₹{livePricing.discountAmount.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400 font-semibold uppercase">Final Payable</div>
+                    <div className="text-base font-mono font-black text-emerald-400 mt-0.5">
+                      ₹{livePricing.finalAmount.toLocaleString('en-IN')}
+                    </div>
+                  </div>
                 </div>
+
+                {/* Exact Gujarati Confirmation Notice Badge (for Trial/Monthly preservation) */}
+                {selectedPlanTier !== 'lifetime' && (
+                  <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <span className="font-semibold leading-relaxed">
+                      નોંધ: આ ફેરફારથી ફક્ત પ્લાનનો પ્રકાર બદલાશે — બાકી રહેલા દિવસોની ગણતરી (Expiry Date) માં કોઈ ફેરફાર થશે નહીં.
+                    </span>
+                  </div>
+                )}
 
                 {editPlanError && (
                   <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                     <span>{editPlanError}</span>
+                  </div>
+                )}
+
+                {/* Top-Up History Log */}
+                {recentTopUps.length > 0 && (
+                  <div className="p-3 rounded-2xl bg-emerald-50/50 border border-emerald-200 space-y-1.5">
+                    <div className="text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-emerald-600" />
+                      Recent Top-Up History
+                    </div>
+                    <div className="space-y-1">
+                      {recentTopUps.map((entry, idx) => (
+                        <div key={`${entry.date}-${idx}`} className="text-[11px] text-slate-700 flex items-center justify-between gap-2">
+                          <div className="truncate">
+                            <span className="font-bold uppercase text-emerald-800">{entry.planType}</span>
+                            <span className="text-slate-500"> · {entry.note}</span>
+                          </div>
+                          <span className="font-mono font-bold text-slate-900 shrink-0">
+                            ₹{(entry.amount || 0).toLocaleString('en-IN')}
+                            {(entry.discount || 0) > 0 && (
+                              <span className="text-[10px] text-emerald-700 ml-1">(-₹{entry.discount})</span>
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1718,11 +2074,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={isSavingEditedPlan || isUnchanged}
+                    disabled={isSavingEditedPlan}
                     className="bg-gradient-to-r from-indigo-600 to-blue-700 hover:brightness-110 disabled:opacity-50 disabled:cursor-not-allowed text-white px-5 py-2 rounded-xl text-xs font-bold shadow-md cursor-pointer flex items-center gap-1.5"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>{isSavingEditedPlan ? 'Saving Plan...' : 'Save Corrected Plan'}</span>
+                    <span>
+                      {isSavingEditedPlan ? 'Saving...' : 'Save / Apply Top-Up'}
+                    </span>
                   </button>
                 </div>
               </form>

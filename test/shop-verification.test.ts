@@ -33,7 +33,7 @@ describe('Admin Registration & Plan-Driven Shop Owner Verification', () => {
     });
 
     expect(SUBSCRIPTION_PLANS.TRIAL.price).toBe(0);
-    expect(SUBSCRIPTION_PLANS.BASIC.price).toBe(300);
+    expect(SUBSCRIPTION_PLANS.BASIC.price).toBe(500);
     expect(SUBSCRIPTION_PLANS.PRO.price).toBe(500);
 
     expect(SUBSCRIPTION_PLANS.TRIAL.maxProducts).toBe(50);

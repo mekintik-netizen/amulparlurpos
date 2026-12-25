@@ -30,6 +30,22 @@ vi.mock('firebase/firestore', async () => {
     doc: (...args: any[]) => docMock(args[0], ...args.slice(1)),
     setDoc: (ref: any, data: any, opts?: any) => setDocMock(ref, data, opts),
     deleteDoc: (ref: any) => deleteDocMock(ref),
+    writeBatch: vi.fn(() => {
+      const ops: Array<{ ref: any; data: any; opts?: any }> = [];
+      return {
+        set: (ref: any, data: any, opts?: any) => {
+          ops.push({ ref, data, opts });
+        },
+        delete: (ref: any) => {
+          deleteDocMock(ref);
+        },
+        commit: async () => {
+          for (const op of ops) {
+            await setDocMock(op.ref, op.data, op.opts);
+          }
+        }
+      };
+    }),
     query: vi.fn((colRef: any, ...filters: any[]) => ({ colRef, filters })),
     where: vi.fn((field: string, op: string, val: any) => ({ field, op, val })),
     onSnapshot: vi.fn((target: any, cb: any) => {
@@ -45,6 +61,7 @@ vi.mock('../src/storage/firebase.ts', () => ({
   ensureAnonymousAuth: vi.fn(async () => ({ uid: 'anon-test-user' })),
   getAdminAuthConfig: vi.fn(),
   updateAdminAuthConfig: vi.fn(),
+  isTransientNetworkError: vi.fn(() => false),
   DEFAULT_ADMIN_AUTH_CONFIG: {}
 }));
 

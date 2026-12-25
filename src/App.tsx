@@ -179,6 +179,13 @@ export default function App() {
             found.name === prev.name &&
             found.subscriptionStatus === prev.subscriptionStatus &&
             found.subscriptionPlanId === prev.subscriptionPlanId &&
+            found.planType === prev.planType &&
+            found.isLifetime === prev.isLifetime &&
+            found.discountAmount === prev.discountAmount &&
+            found.finalAmount === prev.finalAmount &&
+            found.discountNote === prev.discountNote &&
+            found.planEndDate === prev.planEndDate &&
+            found.subscriptionExpiryDate === prev.subscriptionExpiryDate &&
             found.crateBalance === prev.crateBalance
           ) {
             return prev;

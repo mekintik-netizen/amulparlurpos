@@ -12,8 +12,19 @@
 
 export type ShopApprovalStatus = 'PENDING' | 'APPROVED' | 'SUSPENDED';
 export type SubscriptionStatus = 'INACTIVE' | 'ACTIVE' | 'EXPIRED';
-export type SubscriptionPlanId = 'TRIAL' | 'BASIC' | 'PRO';
-export type ShopPlanType = 'FREE_TRIAL' | 'PAID';
+export type SubscriptionPlanId = 'TRIAL' | 'BASIC' | 'PRO' | 'LIFETIME';
+export type ShopPlanTier = 'trial' | 'monthly' | 'lifetime';
+export type ShopPlanType = 'FREE_TRIAL' | 'PAID' | ShopPlanTier;
+
+export interface TopUpHistoryEntry {
+  date: string; // ISO string
+  planType: ShopPlanTier;
+  amount: number; // Final amount paid (basePrice - discount)
+  discount: number; // Discount applied in INR
+  note: string; // e.g. "Monthly Renewal", "First Month Setup + Sub", "Lifetime Upgrade — Special Offer"
+  basePrice?: number;
+  changedBy?: string;
+}
 
 export interface ShopPlanHistoryEntry {
   previousPlanId: SubscriptionPlanId;
@@ -39,22 +50,34 @@ export interface SubscriptionPlan {
   features: string[];
 }
 
+export const PLAN_PRICING = {
+  TRIAL_PRICE: 0,
+  TRIAL_DAYS: 30,
+  MONTHLY_SETUP_FEE: 2500,
+  MONTHLY_FEE: 500,
+  MONTHLY_FIRST_MONTH_TOTAL: 3000,
+  MONTHLY_DAYS: 30,
+  LIFETIME_BASE_PRICE: 10000,
+  LIFETIME_DEFAULT_SPECIAL_DISCOUNT: 2000,
+  LIFETIME_DISCOUNTED_PRICE: 8000
+} as const;
+
 export const SUBSCRIPTION_PLANS: Record<SubscriptionPlanId, SubscriptionPlan> = {
   TRIAL: {
     id: 'TRIAL',
     name: 'Trial Plan',
     price: 0,
     durationDays: 30,
-    description: '30-day evaluation trial with basic barcode billing.',
+    description: '30-day free trial with barcode billing and inventory.',
     maxProducts: 50,
-    features: ['Barcode POS Billing', 'Daily Sales Report', 'Local Backup & Restore', 'Single Counter', 'Max 50 Products']
+    features: ['Barcode POS Billing', 'Daily Sales Report', 'Cloud Sync & Backup', 'Single Counter', 'Max 50 Products']
   },
   BASIC: {
     id: 'BASIC',
     name: 'Basic Parlour',
-    price: 300,
+    price: 500,
     durationDays: 30,
-    description: 'Standard retail pack for Amul franchisees and kiosks.',
+    description: 'Monthly plan: ₹2,500 setup + ₹500 first month (₹3,000), then ₹500/month.',
     maxProducts: 250,
     features: ['Barcode POS Billing', 'Daily Sales & Stock Reports', 'Thermal 58mm/80mm Printing', 'Purchase & Expense Entry', 'Max 250 Products', 'CSV Export']
   },
@@ -63,9 +86,18 @@ export const SUBSCRIPTION_PLANS: Record<SubscriptionPlanId, SubscriptionPlan> = 
     name: 'Pro Dairy Enterprise',
     price: 500,
     durationDays: 30,
-    description: 'Comprehensive solution with multi-counter sync and deep reports.',
+    description: 'Monthly Enterprise plan with multi-counter sync and deep reports.',
     maxProducts: 1000,
     features: ['Unlimited Products & Bills', 'Automated Daily Backups', 'Multi-Terminal Sync Ready', 'Thermal & A4 Invoicing', 'Supplier Khata & P&L Profit Tracking', 'Deep Audit Trail']
+  },
+  LIFETIME: {
+    id: 'LIFETIME',
+    name: 'Lifetime Top-Up Plan',
+    price: 10000,
+    durationDays: 0, // Never expires
+    description: 'One-time ₹10,000 payment (up to ₹2,000 special discount). No monthly expiry.',
+    maxProducts: 99999,
+    features: ['One-Time Payment — No Monthly Fees', 'Unlimited Products & Bills', 'Lifetime Active Cloud Sync', 'Thermal & A4 White-Label PDFs', 'Supplier Khata, Bank & P&L Tracking', 'Priority Support']
   }
 };
 
@@ -97,9 +129,15 @@ export interface Shop {
   subscriptionExpiryDate?: string; // ISO string
   planStartDate?: string; // ISO string
   planEndDate?: string; // ISO string
-  planType?: ShopPlanType; // 'FREE_TRIAL' | 'PAID'
+  planType?: ShopPlanType; // 'trial' | 'monthly' | 'lifetime' (also supports legacy 'FREE_TRIAL' | 'PAID')
   planName?: string; // Friendly display name of assigned plan
+  basePrice?: number; // 0, 500, 3000, or 10000
+  discountAmount?: number; // Admin discount amount (e.g. 0..2000 or custom)
+  finalAmount?: number; // basePrice - discountAmount
+  discountNote?: string; // e.g. "Special Offer", "Launch Discount"
+  topUpHistory?: TopUpHistoryEntry[]; // Audit log of monthly renewals & lifetime upgrades
   isTrial?: boolean; // Explicit flag indicating Free Trial vs Paid Plan
+  isLifetime?: boolean; // Explicit flag indicating Lifetime Active plan
   trialEndDate?: string; // Preserved trial expiry date if present
   planHistory?: ShopPlanHistoryEntry[]; // Audit log of admin plan corrections
   status?: 'active' | 'expired' | 'suspended';
@@ -586,6 +624,8 @@ export interface SubscriptionSettingsConfig {
   monthlyFee: number; // in INR, e.g. 500
   setupFee?: number; // One-time setup charge for new shops, e.g. 2500
   newShopTotalFee?: number; // Total for first month (Setup 2500 + Sub 500 = 3000)
+  lifetimeBasePrice?: number; // One-time Lifetime plan base price, e.g. 10000
+  lifetimeDiscountAmount?: number; // Optional Admin Special Discount, e.g. 2000 (Net ₹8,000)
   currencySymbol: string; // e.g. "₹"
   headerTitle: string; // e.g. "⚠️ સબ્સ્ક્રિપ્શન સમાપ્ત થઈ ગયું છે (Subscription Expired)"
   messageGujarati: string; // Exact requested Gujarati message for regular renewal
@@ -594,12 +634,12 @@ export interface SubscriptionSettingsConfig {
   newShopMessageGujarati?: string; // Exact Gujarati text for New Shop First Month / Onboarding
   newShopWarningMessageGujarati?: string;
   warningDaysThreshold: number; // e.g. 10 days before expiry
-  upiId: string; // e.g. "amulparlour.admin@okhdfcbank"
-  payeeName: string; // e.g. "Amul HQ Admin"
+  upiId: string; // e.g. "parlourpro.admin@okhdfcbank"
+  payeeName: string; // e.g. "ParlourPro HQ Admin"
   upiQrImageUrl?: string; // Optional custom uploaded QR image URL
   adminPhone: string; // e.g. "+919173598234"
   whatsappNumber: string; // e.g. "+919173598234"
-  whatsappMessageTemplate: string; // e.g. "નમસ્તે એડમિન, મેં અમુલ પાર્લર ({shopName} - {shopCode}) માટે ₹{amount} નું સબ્સ્ક્રિપ્શન રિન્યુઅલ પેમેન્ટ કર્યું છે. કૃપા કરીને સ્ક્રીનશોટ ચકાસીને સબ્સ્ક્રિપ્શન રિન્યુ કરી આપશો."
+  whatsappMessageTemplate: string; // e.g. "નમસ્તે એડમિન, મેં પાર્લરપ્રો POS ({shopName} - {shopCode}) માટે ₹{amount} નું સબ્સ્ક્રિપ્શન રિન્યુઅલ પેમેન્ટ કર્યું છે. કૃપા કરીને સ્ક્રીનશોટ ચકાસીને સબ્સ્ક્રિપ્શન રિન્યુ કરી આપશો."
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -608,6 +648,8 @@ export const DEFAULT_SUBSCRIPTION_SETTINGS_CONFIG: SubscriptionSettingsConfig = 
   monthlyFee: 500,
   setupFee: 2500,
   newShopTotalFee: 3000,
+  lifetimeBasePrice: 10000,
+  lifetimeDiscountAmount: 0,
   currencySymbol: '₹',
   headerTitle: '⚠️ સબ્સ્ક્રિપ્શન સમાપ્ત થઈ ગયું છે (Subscription Expired)',
   messageGujarati: 'તમારો ૧ મહિનાનો સબ્સ્ક્રિપ્શન સમય પૂરો થઈ ગયો છે. સોફ્ટવેર સતત ચાલુ રાખવા માટે કૃપા કરીને નીચે આપેલા QR Code પર ₹૫૦૦ (₹500) નું પેમેન્ટ કરીને સબ્સ્ક્રિપ્શન રિન્યુ કરાવો.',

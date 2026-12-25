@@ -196,7 +196,8 @@ export function getUpiQrCodeUrl(
   config: SubscriptionSettingsConfig,
   amount: number = 500,
   shop?: Shop | null,
-  isNewShopParam?: boolean
+  isNewShopParam?: boolean,
+  isLifetimeParam?: boolean
 ): string {
   if (config.upiQrImageUrl && config.upiQrImageUrl.trim().length > 0) {
     return config.upiQrImageUrl.trim();
@@ -205,7 +206,9 @@ export function getUpiQrCodeUrl(
   const payeeName = config.payeeName || 'ParlourPro HQ Admin';
   const upiId = config.upiId || 'parlourpro.admin@okhdfcbank';
   const shopRef = shop?.shopCode ? ` (${shop.shopCode})` : '';
-  const note = (isNewShopParam || amount >= 3000)
+  const note = isLifetimeParam
+    ? `ParlourPro POS Lifetime Plan${shopRef}`
+    : (isNewShopParam || amount >= 3000)
     ? `ParlourPro POS Setup & 1st Month${shopRef}`
     : `ParlourPro POS Renewal${shopRef}`;
 
@@ -220,13 +223,15 @@ export function getUpiQrCodeUrl(
 
 /**
  * Builds the direct WhatsApp chat link with pre-filled Gujarati payment confirmation message.
- * Supports distinct messages for New Shop (₹3000 setup + 1st month) vs Existing Shop (₹500 renewal).
+ * Supports distinct messages for New Shop (₹3000 setup + 1st month), Existing Shop (₹500 renewal),
+ * and Lifetime Top-Up Plan (₹10,000 / discounted ₹8,000 one-time).
  */
 export function getWhatsAppPaymentLink(
   config: SubscriptionSettingsConfig,
   shop?: Shop | null,
   customAmount?: number,
-  isNewShopParam?: boolean
+  isNewShopParam?: boolean,
+  isLifetimeParam?: boolean
 ): string {
   // Clean phone number: remove non-numeric chars except leading +
   const rawNumber = config.whatsappNumber || '+919173598234';
@@ -237,7 +242,9 @@ export function getWhatsAppPaymentLink(
   const amount = customAmount !== undefined ? customAmount : (config.monthlyFee || 500);
 
   let message = '';
-  if (isNewShopParam || amount >= 3000) {
+  if (isLifetimeParam) {
+    message = `નમસ્તે એડમિન, મેં પાર્લરપ્રો POS (${shopName} - ${shopCode}) માટે Lifetime Top-Up Plan નું વન-ટાઇમ પેમેન્ટ ₹${amount.toLocaleString('en-IN')} કર્યું છે. કૃપા કરીને સ્ક્રીનશોટ ચકાસીને Lifetime Plan એક્ટિવ કરી આપશો.`;
+  } else if (isNewShopParam || amount >= 3000) {
     message = `નમસ્તે એડમિન, મેં પાર્લરપ્રો POS (${shopName} - ${shopCode}) માટે સેટઅપ ચાર્જ ₹૨૫૦૦ + સબ્સ્ક્રિપ્શન ચાર્જ ₹૫૦૦ મળીને પહેલા મહિનાના કુલ ₹૩,૦૦૦ નું પેમેન્ટ કર્યું છે. કૃપા કરીને સ્ક્રીનશોટ ચકાસીને એકાઉન્ટ સક્રિય કરી આપશો.`;
   } else {
     message = config.whatsappMessageTemplate ||
