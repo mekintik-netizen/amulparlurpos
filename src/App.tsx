@@ -181,11 +181,14 @@ export default function App() {
             found.subscriptionPlanId === prev.subscriptionPlanId &&
             found.planType === prev.planType &&
             found.isLifetime === prev.isLifetime &&
+            found.isSuspended === prev.isSuspended &&
+            found.status === prev.status &&
             found.discountAmount === prev.discountAmount &&
             found.finalAmount === prev.finalAmount &&
             found.discountNote === prev.discountNote &&
             found.planEndDate === prev.planEndDate &&
             found.subscriptionExpiryDate === prev.subscriptionExpiryDate &&
+            found.previousPlanState?.savedAt === prev.previousPlanState?.savedAt &&
             found.crateBalance === prev.crateBalance
           ) {
             return prev;

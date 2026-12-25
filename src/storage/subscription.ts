@@ -14,6 +14,7 @@
  */
 
 import {
+  PreviousPlanState,
   Shop,
   ShopPlanHistoryEntry,
   ShopPlanTier,
@@ -51,9 +52,23 @@ export interface ShopPlanDisplayInfo {
  * Determines whether a shop is on the one-time Lifetime Active plan.
  */
 export function isLifetimePlan(
-  shop: Partial<Pick<Shop, 'planType' | 'subscriptionPlanId' | 'isLifetime'>> | null | undefined
+  shop:
+    | Partial<
+        Pick<
+          Shop,
+          'planType' | 'subscriptionPlanId' | 'isLifetime' | 'isSuspended' | 'subscriptionStatus' | 'status'
+        >
+      >
+    | null
+    | undefined
 ): boolean {
   if (!shop) return false;
+  if (shop.isSuspended === true) return false;
+  if (String(shop.planType || '').toLowerCase() === 'expired') return false;
+  if (String(shop.subscriptionStatus || '').toUpperCase() === 'EXPIRED') return false;
+  if (String(shop.status || '').toLowerCase() === 'expired' || String(shop.status || '').toLowerCase() === 'suspended') {
+    return false;
+  }
   if (shop.isLifetime === true) return true;
   if (String(shop.planType || '').toLowerCase() === 'lifetime') return true;
   if (shop.subscriptionPlanId === 'LIFETIME') return true;
@@ -61,17 +76,44 @@ export function isLifetimePlan(
 }
 
 /**
+ * Captures the shop's current plan state so any accidental top-up, renewal,
+ * upgrade, or stop action can be cleanly reverted without losing business data.
+ */
+export function capturePreviousPlanState(shop: Shop, savedAt?: string): PreviousPlanState {
+  const rawType = shop.planType || (shop.subscriptionPlanId === 'LIFETIME' ? 'lifetime' : shop.subscriptionPlanId === 'TRIAL' ? 'trial' : 'monthly');
+  return {
+    planType: rawType,
+    subscriptionPlanId: shop.subscriptionPlanId,
+    subscriptionStatus: shop.subscriptionStatus,
+    status: shop.status,
+    planName: shop.planName,
+    isTrial: shop.isTrial,
+    isLifetime: shop.isLifetime,
+    isFirstMonth: shop.isFirstMonth,
+    isSuspended: shop.isSuspended ?? false,
+    startDate: shop.planStartDate || shop.subscriptionStartDate || null,
+    expiryDate: shop.planEndDate || shop.subscriptionExpiryDate || null,
+    basePrice: shop.basePrice,
+    discountAmount: shop.discountAmount,
+    finalAmount: shop.finalAmount,
+    discountNote: shop.discountNote,
+    savedAt: savedAt || new Date().toISOString()
+  };
+}
+
+/**
  * Normalizes any legacy or modern shop record into one of the three canonical plan tiers:
  * 'trial' | 'monthly' | 'lifetime'
  */
 export function getShopPlanTier(
-  shop: Partial<Pick<Shop, 'planType' | 'subscriptionPlanId' | 'isTrial' | 'isLifetime'>> | null | undefined
+  shop: Partial<Pick<Shop, 'planType' | 'subscriptionPlanId' | 'isTrial' | 'isLifetime' | 'isSuspended' | 'subscriptionStatus' | 'status'>> | null | undefined
 ): ShopPlanTier {
   if (!shop) return 'trial';
   if (isLifetimePlan(shop)) return 'lifetime';
   const rawType = String(shop.planType || '').toLowerCase();
   if (rawType === 'monthly' || rawType === 'paid') return 'monthly';
   if (rawType === 'trial' || rawType === 'free_trial') return 'trial';
+  if (shop.subscriptionPlanId === 'LIFETIME' && (shop.isSuspended || rawType === 'expired')) return 'monthly';
   if (shop.subscriptionPlanId === 'TRIAL' || shop.isTrial === true) return 'trial';
   return 'monthly';
 }
@@ -275,7 +317,8 @@ export function applyShopPlanTopUp(
         discount: pricing.discountAmount,
         basePrice: pricing.basePrice,
         note: discountNote && targetTier !== 'lifetime' ? `${defaultNote} — ${discountNote}` : defaultNote,
-        changedBy: adminUsername
+        changedBy: adminUsername,
+        status: 'active'
       }
     : null;
 
@@ -296,6 +339,8 @@ export function applyShopPlanTopUp(
     ...(nextExpiryDate ? { preservedExpiryDate: nextExpiryDate } : {})
   };
 
+  const shouldSaveSnapshot = targetTier === 'lifetime' || Boolean(params.extendMonthlyByDays) || shouldRecordTopUp;
+
   return {
     ...shop,
     approvalStatus: targetTier === 'lifetime' || params.extendMonthlyByDays ? 'APPROVED' : shop.approvalStatus,
@@ -310,16 +355,157 @@ export function applyShopPlanTopUp(
     discountNote,
     isTrial: targetTier === 'trial',
     isLifetime: targetTier === 'lifetime',
+    isSuspended: false,
     isFirstMonth: nextIsFirstMonth,
     renewalCount: nextRenewalCount,
     subscriptionStartDate: nextStartDate,
     planStartDate: nextStartDate,
     subscriptionExpiryDate: nextExpiryDate,
     planEndDate: nextExpiryDate,
+    previousPlanState: shouldSaveSnapshot ? capturePreviousPlanState(shop, now) : shop.previousPlanState,
     topUpHistory: topUpEntry ? [...(shop.topUpHistory || []), topUpEntry] : [...(shop.topUpHistory || [])],
     planHistory: [...(shop.planHistory || []), historyEntry],
     ownerIdVerified: targetTier === 'lifetime' || params.extendMonthlyByDays ? true : shop.ownerIdVerified,
     verifiedByAdmin: targetTier === 'lifetime' || params.extendMonthlyByDays ? adminUsername : shop.verifiedByAdmin,
+    updatedAt: now
+  };
+}
+
+/**
+ * Reverts a shop's most recent top-up / renewal / plan activation using its saved
+ * `previousPlanState` snapshot. Marks the latest active entry in `topUpHistory` as
+ * `reverted` without touching any shop business data (`products`, `sales`, `purchases`,
+ * `khata`, or `expenses`).
+ */
+export function revertLastShopPlanTopUp(
+  shop: Shop,
+  adminUsername = 'admin',
+  reason = 'Accidental activation / Admin revert',
+  nowIso?: string
+): Shop {
+  const prev = shop.previousPlanState;
+  if (!prev) {
+    throw new Error('No previous plan snapshot is available to undo for this shop.');
+  }
+
+  const now = nowIso || new Date().toISOString();
+  const prevTierRaw = String(prev.planType || '').toLowerCase();
+  const isPrevLifetime =
+    prev.isLifetime === true ||
+    prevTierRaw === 'lifetime' ||
+    prev.subscriptionPlanId === 'LIFETIME';
+  const isPrevExpired = prevTierRaw === 'expired' || prev.isSuspended === true;
+
+  const nextTopUpHistory = [...(shop.topUpHistory || [])];
+  let revertedAny = false;
+  for (let i = nextTopUpHistory.length - 1; i >= 0; i--) {
+    if (nextTopUpHistory[i].status !== 'reverted') {
+      nextTopUpHistory[i] = {
+        ...nextTopUpHistory[i],
+        status: 'reverted',
+        revertedAt: now,
+        revertedBy: adminUsername,
+        revertReason: reason
+      };
+      revertedAny = true;
+      break;
+    }
+  }
+
+  const restoredStartDate = prev.startDate || shop.planStartDate || shop.subscriptionStartDate;
+  const restoredExpiryDate = isPrevLifetime ? undefined : (prev.expiryDate || undefined);
+  const restoredStatus: Shop['subscriptionStatus'] =
+    prev.subscriptionStatus || (isPrevExpired ? 'EXPIRED' : 'ACTIVE');
+  const restoredSimpleStatus: Shop['status'] =
+    prev.status || (isPrevExpired ? 'expired' : 'active');
+  const restoredPlanId: SubscriptionPlanId =
+    prev.subscriptionPlanId ||
+    (isPrevLifetime ? 'LIFETIME' : prevTierRaw === 'trial' || prevTierRaw === 'free_trial' ? 'TRIAL' : 'BASIC');
+
+  const currentInfo = getShopPlanDisplayInfo(shop);
+  const auditEntry: ShopPlanHistoryEntry = {
+    previousPlanId: shop.subscriptionPlanId || 'TRIAL',
+    newPlanId: restoredPlanId,
+    previousPlanType: shop.planType || currentInfo.tier,
+    newPlanType: prev.planType,
+    previousPlanLabel: currentInfo.fullLabel,
+    newPlanLabel: prev.planName || String(prev.planType),
+    note: `Undo Last Renewal / Revert by Admin (${reason})${revertedAny ? ' — topUpHistory entry marked reverted' : ''} — all shop data intact`,
+    changedBy: adminUsername,
+    changedAt: now,
+    ...(restoredStartDate ? { preservedStartDate: restoredStartDate } : {}),
+    ...(restoredExpiryDate ? { preservedExpiryDate: restoredExpiryDate } : {})
+  };
+
+  return {
+    ...shop,
+    planType: prev.planType,
+    subscriptionPlanId: restoredPlanId,
+    subscriptionStatus: restoredStatus,
+    status: restoredSimpleStatus,
+    planName: prev.planName,
+    isTrial: prev.isTrial ?? (prevTierRaw === 'trial' || prevTierRaw === 'free_trial'),
+    isLifetime: isPrevLifetime && !isPrevExpired,
+    isFirstMonth: prev.isFirstMonth,
+    isSuspended: prev.isSuspended ?? false,
+    subscriptionStartDate: restoredStartDate,
+    planStartDate: restoredStartDate,
+    subscriptionExpiryDate: restoredExpiryDate,
+    planEndDate: restoredExpiryDate,
+    basePrice: prev.basePrice,
+    discountAmount: prev.discountAmount,
+    finalAmount: prev.finalAmount,
+    discountNote: prev.discountNote,
+    topUpHistory: nextTopUpHistory,
+    planHistory: [...(shop.planHistory || []), auditEntry],
+    previousPlanState: null,
+    updatedAt: now
+  };
+}
+
+/**
+ * Safely stops / suspends a shop's active plan (`planType: 'expired'`, `isSuspended: true`,
+ * expiry set to yesterday) so the shop counter immediately moves to the payment/trial-ended screen
+ * via Firestore `onSnapshot` while preserving 100% of business data.
+ *
+ * Also saves `previousPlanState` beforehand so Admin can undo the stop with one click.
+ */
+export function stopOrSuspendShopPlan(
+  shop: Shop,
+  adminUsername = 'admin',
+  reason = 'Plan stopped / suspended by Admin',
+  nowIso?: string
+): Shop {
+  const now = nowIso || new Date().toISOString();
+  const yesterdayIso = new Date(new Date(now).getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const prevSnapshot = capturePreviousPlanState(shop, now);
+  const currentInfo = getShopPlanDisplayInfo(shop);
+
+  const auditEntry: ShopPlanHistoryEntry = {
+    previousPlanId: shop.subscriptionPlanId || 'TRIAL',
+    newPlanId: shop.subscriptionPlanId || 'TRIAL',
+    previousPlanType: shop.planType || currentInfo.tier,
+    newPlanType: 'expired',
+    previousPlanLabel: currentInfo.fullLabel,
+    newPlanLabel: 'Expired / Stopped by Admin',
+    note: `Plan stopped / suspended (Expired) by Admin (${reason}) — all shop bills, stock & khata intact`,
+    changedBy: adminUsername,
+    changedAt: now,
+    preservedExpiryDate: yesterdayIso
+  };
+
+  return {
+    ...shop,
+    planType: 'expired',
+    subscriptionStatus: 'EXPIRED',
+    status: 'expired',
+    isLifetime: false,
+    isTrial: false,
+    isSuspended: true,
+    planEndDate: yesterdayIso,
+    subscriptionExpiryDate: yesterdayIso,
+    previousPlanState: prevSnapshot,
+    planHistory: [...(shop.planHistory || []), auditEntry],
     updatedAt: now
   };
 }
@@ -430,6 +616,29 @@ export function isShopSubscriptionActive(shop: Shop | null | undefined): Subscri
       isPendingApproval: false,
       daysRemaining: 0,
       message: 'Shop account is suspended by ParlourPro Headquarters Admin.'
+    };
+  }
+
+  // Explicit Admin Stop / Expired Plan check (runs BEFORE Lifetime check so even Lifetime can be stopped safely)
+  if (shop.isSuspended === true || String(shop.planType || '').toLowerCase() === 'expired') {
+    const expiryDate = shop.planEndDate || shop.subscriptionExpiryDate;
+    const formattedDate = expiryDate
+      ? new Date(expiryDate).toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric'
+        })
+      : 'Stopped by Admin';
+    return {
+      isActive: false,
+      isExpired: true,
+      isPendingApproval: false,
+      isLifetime: false,
+      daysRemaining: 0,
+      formattedExpiryDate: formattedDate,
+      expiryFormatted: formattedDate,
+      expiryDateISO: expiryDate,
+      message: 'Plan stopped / expired. Please complete payment or contact Admin to reactivate.'
     };
   }
 
@@ -572,7 +781,8 @@ export function renewShopSubscription(shop: Shop, extensionDays = 30, adminUsern
     note: isNewShop(shop)
       ? `First Month Setup + Monthly (+${extensionDays} Days)`
       : `Monthly Renewal (+${extensionDays} Days)`,
-    changedBy: adminUsername
+    changedBy: adminUsername,
+    status: 'active'
   };
 
   return {
@@ -590,12 +800,14 @@ export function renewShopSubscription(shop: Shop, extensionDays = 30, adminUsern
     finalAmount: renewalAmount,
     isTrial: false,
     isLifetime: false,
+    isSuspended: false,
     subscriptionStartDate: shop.subscriptionStartDate || shop.planStartDate || nowIso,
     subscriptionExpiryDate: newExpiryDateISO,
     planStartDate: shop.planStartDate || shop.subscriptionStartDate || nowIso,
     planEndDate: newExpiryDateISO,
     isFirstMonth: false,
     renewalCount: (shop.renewalCount || 0) + 1,
+    previousPlanState: capturePreviousPlanState(shop, nowIso),
     topUpHistory: [...(shop.topUpHistory || []), topUpEntry],
     ownerIdVerified: true,
     ownerVerifiedAt: shop.ownerVerifiedAt || nowIso,

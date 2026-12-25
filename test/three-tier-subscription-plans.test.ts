@@ -23,7 +23,10 @@ import {
   getShopPlanTier,
   isLifetimePlan,
   isNewShop,
-  isShopSubscriptionActive
+  isShopSubscriptionActive,
+  renewShopSubscription,
+  revertLastShopPlanTopUp,
+  stopOrSuspendShopPlan
 } from '../src/storage/subscription.ts';
 import {
   getUpiQrCodeUrl,
@@ -264,5 +267,130 @@ describe('Three-Tier Subscription & Plan Management', () => {
 
     expect(bannerSource).toContain('no-print');
     expect(bannerSource).toContain('isLifetimePlan');
+  });
+
+  it('saves previousPlanState on top-up/renewal and cleanly reverts via Undo Last Renewal', () => {
+    const originalExpiry = '2026-10-31T00:00:00.000Z';
+    const trialShop = makeBaseShop({
+      planType: 'trial',
+      subscriptionPlanId: 'TRIAL',
+      planEndDate: originalExpiry,
+      subscriptionExpiryDate: originalExpiry,
+      basePrice: 0,
+      discountAmount: 0,
+      finalAmount: 0
+    });
+
+    // Accidental Lifetime upgrade
+    const accidentalLifetime = applyShopPlanTopUp(trialShop, {
+      planType: 'lifetime',
+      discountAmount: 2000,
+      discountNote: 'Accidental Click',
+      adminUsername: 'master_admin',
+      nowIso: '2026-10-20T10:00:00.000Z'
+    });
+
+    expect(accidentalLifetime.previousPlanState).toMatchObject({
+      planType: 'trial',
+      expiryDate: originalExpiry,
+      basePrice: 0,
+      discountAmount: 0,
+      finalAmount: 0
+    });
+    expect(accidentalLifetime.topUpHistory?.[0].status).toBe('active');
+
+    // Revert back to exact previous state
+    const reverted = revertLastShopPlanTopUp(
+      accidentalLifetime,
+      'master_admin',
+      'Accidental activation / Admin revert',
+      '2026-10-20T10:05:00.000Z'
+    );
+
+    expect(reverted.planType).toBe('trial');
+    expect(reverted.subscriptionPlanId).toBe('TRIAL');
+    expect(reverted.isLifetime).toBe(false);
+    expect(reverted.planEndDate).toBe(originalExpiry);
+    expect(reverted.subscriptionExpiryDate).toBe(originalExpiry);
+    expect(reverted.basePrice).toBe(0);
+    expect(reverted.discountAmount).toBe(0);
+    expect(reverted.finalAmount).toBe(0);
+    expect(reverted.previousPlanState).toBeNull();
+    expect(reverted.topUpHistory?.[0].status).toBe('reverted');
+    expect(reverted.topUpHistory?.[0].revertReason).toBe('Accidental activation / Admin revert');
+    expect(isLifetimePlan(reverted)).toBe(false);
+
+    // Calling revert again without a saved snapshot must throw cleanly
+    expect(() => revertLastShopPlanTopUp(reverted)).toThrow();
+
+    // Verify renewShopSubscription also saves previousPlanState & status: 'active'
+    const renewed = renewShopSubscription(reverted, 30, 'master_admin');
+    expect(renewed.previousPlanState?.planType).toBe('trial');
+    expect(renewed.topUpHistory?.[renewed.topUpHistory.length - 1].status).toBe('active');
+  });
+
+  it('stops/suspends even a Lifetime plan into expired payment-screen mode and supports 1-click undo', () => {
+    const lifetimeShop = applyShopPlanTopUp(makeBaseShop(), {
+      planType: 'lifetime',
+      discountAmount: 2000,
+      discountNote: 'VIP Offer',
+      nowIso: '2026-10-15T10:00:00.000Z'
+    });
+    expect(isShopSubscriptionActive(lifetimeShop).isActive).toBe(true);
+    expect(isShopSubscriptionActive(lifetimeShop).isLifetime).toBe(true);
+
+    const stopped = stopOrSuspendShopPlan(
+      lifetimeShop,
+      'master_admin',
+      'Payment bounced',
+      '2026-10-16T12:00:00.000Z'
+    );
+
+    expect(stopped.planType).toBe('expired');
+    expect(stopped.isSuspended).toBe(true);
+    expect(stopped.isLifetime).toBe(false);
+    expect(stopped.subscriptionStatus).toBe('EXPIRED');
+    expect(stopped.status).toBe('expired');
+    expect(new Date(stopped.planEndDate!).getTime()).toBeLessThan(
+      new Date('2026-10-16T12:00:00.000Z').getTime()
+    );
+    expect(stopped.previousPlanState?.planType).toBe('lifetime');
+    expect(isLifetimePlan(stopped)).toBe(false);
+
+    const check = isShopSubscriptionActive(stopped);
+    expect(check.isActive).toBe(false);
+    expect(check.isExpired).toBe(true);
+    expect(check.isLifetime).toBe(false);
+
+    // Undo the accidental stop -> restores Lifetime Active immediately
+    const restored = revertLastShopPlanTopUp(stopped, 'master_admin', 'Accidental stop');
+    expect(restored.planType).toBe('lifetime');
+    expect(restored.isSuspended).toBe(false);
+    expect(isLifetimePlan(restored)).toBe(true);
+    expect(isShopSubscriptionActive(restored).isActive).toBe(true);
+    expect(isShopSubscriptionActive(restored).isLifetime).toBe(true);
+  });
+
+  it('exposes Undo Last Renewal, Stop Plan, confirmation modal, and real-time Firestore sync handling', () => {
+    const root = process.cwd();
+    const adminSource = fs.readFileSync(
+      path.join(root, 'src/components/admin/AdminPortal.tsx'),
+      'utf8'
+    );
+    const syncSource = fs.readFileSync(
+      path.join(root, 'src/storage/firestoreSync.ts'),
+      'utf8'
+    );
+
+    expect(adminSource).toContain('Undo Last Renewal / પ્લાન રિવર્ટ કરો');
+    expect(adminSource).toContain('Stop / Suspend Plan (Expired કરો)');
+    expect(adminSource).toContain('All shop bills, stock, and khata data will remain 100% intact.');
+    expect(adminSource).toContain('revertLastShopPlanTopUp(');
+    expect(adminSource).toContain('stopOrSuspendShopPlan(');
+    expect(adminSource).toContain('reverted');
+
+    expect(syncSource).toContain('payload.previousPlanState = null');
+    expect(syncSource).toContain('remoteShop.isSuspended');
+    expect(syncSource).toContain('remoteShop.previousPlanState?.savedAt');
   });
 });

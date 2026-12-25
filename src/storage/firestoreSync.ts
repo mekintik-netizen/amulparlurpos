@@ -129,11 +129,22 @@ export async function syncShopToCloud(shop: Shop): Promise<void> {
   try {
     await ensureAnonymousAuth();
     const shopRef = doc(db, 'shops', shop.id);
-    await setDoc(shopRef, sanitizeForFirestore({
+    const payload = sanitizeForFirestore({
       ...shop,
       shopId: shop.id,
       updatedAt: new Date().toISOString()
-    }), { merge: true });
+    });
+    // Ensure merge: true explicitly clears fields when reverting or upgrading to Lifetime
+    if (shop.previousPlanState === null) {
+      payload.previousPlanState = null;
+    }
+    if (shop.isLifetime === true || shop.planEndDate === undefined) {
+      payload.planEndDate = null;
+    }
+    if (shop.isLifetime === true || shop.subscriptionExpiryDate === undefined) {
+      payload.subscriptionExpiryDate = null;
+    }
+    await setDoc(shopRef, payload, { merge: true });
   } catch (err) {
     console.warn('[Firestore] Failed to sync shop to cloud:', err);
   }
@@ -1397,7 +1408,7 @@ export function startShopRealtimeSync(
         markShopCollectionLoadedFromCloud(shopId, 'shop');
         if (snap.exists()) {
           const remoteShop = normalizeRemoteShop(snap.data() as Record<string, any>, snap.id);
-          const signature = `${remoteShop.updatedAt || ''}|${remoteShop.subscriptionStatus || ''}|${remoteShop.subscriptionPlanId || ''}|${remoteShop.planType || ''}|${remoteShop.isLifetime ? '1' : '0'}|${remoteShop.discountAmount ?? ''}|${remoteShop.finalAmount ?? ''}|${remoteShop.planEndDate || remoteShop.subscriptionExpiryDate || ''}|${remoteShop.name || ''}|${remoteShop.crateBalance ?? ''}`;
+          const signature = `${remoteShop.updatedAt || ''}|${remoteShop.subscriptionStatus || ''}|${remoteShop.subscriptionPlanId || ''}|${remoteShop.planType || ''}|${remoteShop.isLifetime ? '1' : '0'}|${remoteShop.isSuspended ? '1' : '0'}|${remoteShop.previousPlanState?.savedAt || ''}|${remoteShop.discountAmount ?? ''}|${remoteShop.finalAmount ?? ''}|${remoteShop.planEndDate || remoteShop.subscriptionExpiryDate || ''}|${remoteShop.name || ''}|${remoteShop.crateBalance ?? ''}`;
           if (signature === lastShopSnapshotSignature) {
             return;
           }
@@ -1893,6 +1904,9 @@ export function normalizeRemoteShop(raw: Record<string, any> | undefined, docId:
     approvalStatus: data.approvalStatus || (data.status === 'suspended' ? 'SUSPENDED' : 'APPROVED'),
     subscriptionPlanId: data.subscriptionPlanId || 'BASIC',
     subscriptionStatus: data.subscriptionStatus || (data.status === 'expired' ? 'EXPIRED' : 'ACTIVE'),
+    planEndDate: data.planEndDate === null ? undefined : data.planEndDate,
+    subscriptionExpiryDate: data.subscriptionExpiryDate === null ? undefined : data.subscriptionExpiryDate,
+    previousPlanState: data.previousPlanState === null ? null : data.previousPlanState,
     createdAt: data.createdAt || data.updatedAt || fallbackIso,
     updatedAt: data.updatedAt || data.createdAt || fallbackIso
   };

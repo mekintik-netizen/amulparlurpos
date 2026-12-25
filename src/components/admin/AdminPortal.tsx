@@ -45,7 +45,9 @@ import {
   FlaskConical,
   Mail,
   Edit3,
-  History
+  History,
+  Undo2,
+  PauseCircle
 } from 'lucide-react';
 import {
   Shop,
@@ -63,6 +65,9 @@ import {
   activateOneMonthSubscription,
   renewShopSubscription,
   correctShopPlanPreservingExpiry,
+  capturePreviousPlanState,
+  revertLastShopPlanTopUp,
+  stopOrSuspendShopPlan,
   applyShopPlanTopUp,
   computePlanPricing,
   getShopPlanDisplayInfo,
@@ -132,6 +137,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [planDiscountNote, setPlanDiscountNote] = useState<string>('');
   const [isSavingEditedPlan, setIsSavingEditedPlan] = useState(false);
   const [editPlanError, setEditPlanError] = useState<string | null>(null);
+  const [planRecoveryConfirm, setPlanRecoveryConfirm] = useState<'UNDO' | 'STOP' | null>(null);
+  const [isExecutingRecovery, setIsExecutingRecovery] = useState(false);
 
   // Form State
   const [shopName, setShopName] = useState('');
@@ -617,6 +624,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     try {
       const updatedShop = renewShopSubscription(shop, 30, currentUser?.username || 'admin');
       await AppRepository.shops.save(updatedShop);
+      await syncShopToCloud(updatedShop);
       await loadShops();
       if (onShopsUpdated) onShopsUpdated();
       const subInfo = isShopSubscriptionActive(updatedShop);
@@ -655,6 +663,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             planType: selectedPlanForQuickVerify === 'TRIAL' ? 'trial' : 'monthly',
             isTrial: selectedPlanForQuickVerify === 'TRIAL',
             isLifetime: false,
+            isSuspended: false,
             subscriptionStatus: 'ACTIVE',
             status: 'active',
             approvalStatus: 'APPROVED',
@@ -665,6 +674,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             planStartDate: now,
             subscriptionExpiryDate: expiryDate,
             planEndDate: expiryDate,
+            previousPlanState: capturePreviousPlanState(quickVerifyShop, now),
             updatedAt: now
           };
 
@@ -760,11 +770,59 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         );
       }
       setTimeout(() => setToastMessage(null), 5000);
+      setPlanRecoveryConfirm(null);
       setEditPlanShop(null);
     } catch (err: any) {
       setEditPlanError(err?.message || 'Failed to save plan update.');
     } finally {
       setIsSavingEditedPlan(false);
+    }
+  };
+
+  // Safe Recovery Actions: Undo Last Top-Up / Renewal OR Stop / Suspend Plan (Expired)
+  // Guarantees ZERO deletion or modification of any shop subcollections (products, sales, purchases, khata, expenses).
+  const handleConfirmPlanRecovery = async () => {
+    if (!editPlanShop || !planRecoveryConfirm) return;
+    setEditPlanError(null);
+    setIsExecutingRecovery(true);
+    try {
+      const adminUsername = currentUser?.username || 'admin';
+      const updatedShop =
+        planRecoveryConfirm === 'UNDO'
+          ? revertLastShopPlanTopUp(
+              editPlanShop,
+              adminUsername,
+              'Accidental activation / Admin revert'
+            )
+          : stopOrSuspendShopPlan(
+              editPlanShop,
+              adminUsername,
+              'Plan stopped / suspended by Admin'
+            );
+
+      await AppRepository.shops.save(updatedShop);
+      await syncShopToCloud(updatedShop);
+      await loadShops();
+      if (onShopsUpdated) onShopsUpdated();
+
+      if (planRecoveryConfirm === 'UNDO') {
+        const restoredSub = isShopSubscriptionActive(updatedShop);
+        setToastMessage(
+          `Reverted last plan update for ${updatedShop.name} (${updatedShop.shopCode}) — restored to ${String(updatedShop.planType || 'previous').toUpperCase()} (${restoredSub.formattedExpiryDate || 'Restored'}). All shop data is 100% intact.`
+        );
+      } else {
+        setToastMessage(
+          `Plan stopped (Expired) for ${updatedShop.name} (${updatedShop.shopCode}) — counter moved to payment screen. All shop bills, stock & khata remain 100% intact.`
+        );
+      }
+      setTimeout(() => setToastMessage(null), 6000);
+      setPlanRecoveryConfirm(null);
+      setEditPlanShop(null);
+    } catch (err: any) {
+      setEditPlanError(err?.message || 'Failed to execute plan recovery action.');
+      setPlanRecoveryConfirm(null);
+    } finally {
+      setIsExecutingRecovery(false);
     }
   };
 
@@ -1532,6 +1590,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               setPlanDiscountInput(String(shop.discountAmount ?? 0));
                               setPlanDiscountNote(shop.discountNote || '');
                               setEditPlanError(null);
+                              setPlanRecoveryConfirm(null);
                             }}
                             className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1 shadow-2xs"
                             title="Edit subscription plan, apply Lifetime Top-Up or special discount"
@@ -1707,7 +1766,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setEditPlanShop(null)}
+                  onClick={() => {
+                    setPlanRecoveryConfirm(null);
+                    setEditPlanShop(null);
+                  }}
                   className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition cursor-pointer"
                   aria-label="Close Edit Plan modal"
                 >
@@ -2025,21 +2087,55 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       <History className="w-3.5 h-3.5 text-emerald-600" />
                       Recent Top-Up History
                     </div>
-                    <div className="space-y-1">
-                      {recentTopUps.map((entry, idx) => (
-                        <div key={`${entry.date}-${idx}`} className="text-[11px] text-slate-700 flex items-center justify-between gap-2">
-                          <div className="truncate">
-                            <span className="font-bold uppercase text-emerald-800">{entry.planType}</span>
-                            <span className="text-slate-500"> · {entry.note}</span>
+                    <div className="space-y-1.5">
+                      {recentTopUps.map((entry, idx) => {
+                        const isReverted = entry.status === 'reverted';
+                        return (
+                          <div
+                            key={`${entry.date}-${idx}`}
+                            className={`text-[11px] flex items-start justify-between gap-2 ${
+                              isReverted ? 'text-slate-400' : 'text-slate-700'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate flex items-center gap-1.5">
+                                <span
+                                  className={`font-bold uppercase ${
+                                    isReverted ? 'text-rose-600 line-through' : 'text-emerald-800'
+                                  }`}
+                                >
+                                  {entry.planType}
+                                </span>
+                                {isReverted ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-extrabold uppercase tracking-wide shrink-0">
+                                    reverted
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-extrabold uppercase tracking-wide shrink-0">
+                                    active
+                                  </span>
+                                )}
+                                <span className="text-slate-500 truncate">· {entry.note}</span>
+                              </div>
+                              {isReverted && entry.revertReason && (
+                                <div className="text-[10px] text-rose-600/90 mt-0.5">
+                                  Reverted: {entry.revertReason}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              className={`font-mono font-bold shrink-0 ${
+                                isReverted ? 'text-slate-400 line-through' : 'text-slate-900'
+                              }`}
+                            >
+                              ₹{(entry.amount || 0).toLocaleString('en-IN')}
+                              {(entry.discount || 0) > 0 && (
+                                <span className="text-[10px] text-emerald-700 ml-1">(-₹{entry.discount})</span>
+                              )}
+                            </span>
                           </div>
-                          <span className="font-mono font-bold text-slate-900 shrink-0">
-                            ₹{(entry.amount || 0).toLocaleString('en-IN')}
-                            {(entry.discount || 0) > 0 && (
-                              <span className="text-[10px] text-emerald-700 ml-1">(-₹{entry.discount})</span>
-                            )}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -2064,17 +2160,88 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </div>
                 )}
 
+                {/* Safe Admin Recovery Controls: Undo Last Top-Up / Stop Plan */}
+                <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-extrabold text-amber-900 uppercase tracking-wide flex items-center gap-1.5">
+                        <Undo2 className="w-3.5 h-3.5 text-amber-700" />
+                        <span>Safe Recovery Controls (Zero Data Loss)</span>
+                      </div>
+                      <p className="text-[11px] text-amber-800/90 mt-0.5 leading-snug">
+                        Instantly fix an accidental renewal or pause access without touching any shop bills, stock, or khata records.
+                      </p>
+                    </div>
+                  </div>
+
+                  {editPlanShop.previousPlanState && (
+                    <div className="text-[10px] text-slate-700 bg-white/80 border border-amber-200/80 rounded-xl px-2.5 py-1.5 font-mono">
+                      Saved Snapshot:{' '}
+                      <span className="font-bold uppercase text-slate-900">
+                        {String(editPlanShop.previousPlanState.planType)}
+                      </span>
+                      {' · Expiry: '}
+                      <span className="font-semibold">
+                        {editPlanShop.previousPlanState.expiryDate
+                          ? new Date(editPlanShop.previousPlanState.expiryDate).toLocaleDateString('en-IN', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric'
+                            })
+                          : 'None'}
+                      </span>
+                      {typeof editPlanShop.previousPlanState.finalAmount === 'number' && (
+                        <> · ₹{editPlanShop.previousPlanState.finalAmount.toLocaleString('en-IN')}</>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={!editPlanShop.previousPlanState || isExecutingRecovery || isSavingEditedPlan}
+                      onClick={() => setPlanRecoveryConfirm('UNDO')}
+                      className="w-full px-3 py-2 rounded-xl text-[11px] font-extrabold border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                      title={
+                        editPlanShop.previousPlanState
+                          ? 'Restore exact previous plan snapshot & mark last top-up as reverted'
+                          : 'No previous plan snapshot saved yet'
+                      }
+                    >
+                      <Undo2 className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      <span>Undo Last Renewal / પ્લાન રિવર્ટ કરો</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        isExecutingRecovery ||
+                        isSavingEditedPlan ||
+                        (editPlanShop.isSuspended === true && String(editPlanShop.planType || '').toLowerCase() === 'expired')
+                      }
+                      onClick={() => setPlanRecoveryConfirm('STOP')}
+                      className="w-full px-3 py-2 rounded-xl text-[11px] font-extrabold border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 disabled:opacity-45 disabled:cursor-not-allowed transition cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                      title="Immediately pause this shop's plan and move it back to the payment screen"
+                    >
+                      <PauseCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                      <span>Stop / Suspend Plan (Expired કરો)</span>
+                    </button>
+                  </div>
+                </div>
+
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setEditPlanShop(null)}
+                    onClick={() => {
+                      setPlanRecoveryConfirm(null);
+                      setEditPlanShop(null);
+                    }}
                     className="px-4 py-2 text-slate-600 hover:text-slate-900 text-xs font-semibold rounded-xl cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    disabled={isSavingEditedPlan}
+                    disabled={isSavingEditedPlan || isExecutingRecovery}
                     className="bg-gradient-to-r from-indigo-600 to-blue-700 hover:brightness-110 disabled:opacity-50 disabled:cursor-not-allowed text-white px-5 py-2 rounded-xl text-xs font-bold shadow-md cursor-pointer flex items-center gap-1.5"
                   >
                     <CheckCircle2 className="w-4 h-4" />
@@ -2085,6 +2252,83 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </div>
               </form>
             </div>
+
+            {/* Safety Confirmation Modal for Undo Last Renewal / Stop Plan */}
+            {planRecoveryConfirm && (
+              <div className="fixed inset-0 z-[60] bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+                <div className="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 animate-in fade-in duration-150">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`p-2.5 rounded-2xl shrink-0 ${
+                        planRecoveryConfirm === 'UNDO'
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-rose-100 text-rose-700'
+                      }`}
+                    >
+                      {planRecoveryConfirm === 'UNDO' ? (
+                        <Undo2 className="w-5 h-5" />
+                      ) : (
+                        <PauseCircle className="w-5 h-5" />
+                      )}
+                    </div>
+                    <div>
+                      <h4 className="font-extrabold text-sm text-slate-900">
+                        {planRecoveryConfirm === 'UNDO'
+                          ? 'Undo Last Renewal / પ્લાન રિવર્ટ કરો'
+                          : 'Stop / Suspend Plan (Expired કરો)'}
+                      </h4>
+                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                        Are you sure you want to {planRecoveryConfirm === 'UNDO' ? 'revert' : 'stop'} this plan for{' '}
+                        <span className="font-extrabold text-slate-900">{editPlanShop.name}</span>? All shop bills, stock, and khata data will remain 100% intact.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      {planRecoveryConfirm === 'UNDO'
+                        ? 'Restores previousPlanState immediately and marks the accidental topUpHistory entry as reverted.'
+                        : 'Moves the shop to the payment / trial-ended screen via real-time sync. Zero subcollection records are modified.'}
+                    </span>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isExecutingRecovery}
+                      onClick={() => setPlanRecoveryConfirm(null)}
+                      className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 rounded-xl cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isExecutingRecovery}
+                      onClick={handleConfirmPlanRecovery}
+                      className={`px-4 py-2 rounded-xl text-xs font-extrabold text-white shadow-md cursor-pointer flex items-center gap-1.5 disabled:opacity-50 ${
+                        planRecoveryConfirm === 'UNDO'
+                          ? 'bg-amber-600 hover:bg-amber-700'
+                          : 'bg-rose-600 hover:bg-rose-700'
+                      }`}
+                    >
+                      {planRecoveryConfirm === 'UNDO' ? (
+                        <Undo2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <PauseCircle className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isExecutingRecovery
+                          ? 'Applying...'
+                          : planRecoveryConfirm === 'UNDO'
+                          ? 'Confirm Revert'
+                          : 'Confirm Stop Plan'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}

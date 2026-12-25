@@ -14,7 +14,26 @@ export type ShopApprovalStatus = 'PENDING' | 'APPROVED' | 'SUSPENDED';
 export type SubscriptionStatus = 'INACTIVE' | 'ACTIVE' | 'EXPIRED';
 export type SubscriptionPlanId = 'TRIAL' | 'BASIC' | 'PRO' | 'LIFETIME';
 export type ShopPlanTier = 'trial' | 'monthly' | 'lifetime';
-export type ShopPlanType = 'FREE_TRIAL' | 'PAID' | ShopPlanTier;
+export type ShopPlanType = 'FREE_TRIAL' | 'PAID' | ShopPlanTier | 'expired';
+
+export interface PreviousPlanState {
+  planType: ShopPlanType;
+  subscriptionPlanId?: SubscriptionPlanId;
+  subscriptionStatus?: SubscriptionStatus;
+  status?: 'active' | 'expired' | 'suspended';
+  planName?: string;
+  isTrial?: boolean;
+  isLifetime?: boolean;
+  isFirstMonth?: boolean;
+  isSuspended?: boolean;
+  startDate?: string | null;
+  expiryDate?: string | null;
+  basePrice?: number;
+  discountAmount?: number;
+  finalAmount?: number;
+  discountNote?: string;
+  savedAt: string; // ISO string
+}
 
 export interface TopUpHistoryEntry {
   date: string; // ISO string
@@ -24,6 +43,10 @@ export interface TopUpHistoryEntry {
   note: string; // e.g. "Monthly Renewal", "First Month Setup + Sub", "Lifetime Upgrade — Special Offer"
   basePrice?: number;
   changedBy?: string;
+  status?: 'active' | 'reverted';
+  revertedAt?: string;
+  revertedBy?: string;
+  revertReason?: string;
 }
 
 export interface ShopPlanHistoryEntry {
@@ -136,8 +159,10 @@ export interface Shop {
   finalAmount?: number; // basePrice - discountAmount
   discountNote?: string; // e.g. "Special Offer", "Launch Discount"
   topUpHistory?: TopUpHistoryEntry[]; // Audit log of monthly renewals & lifetime upgrades
+  previousPlanState?: PreviousPlanState | null; // Saved snapshot before last top-up/renewal/stop for safe 1-click Undo
   isTrial?: boolean; // Explicit flag indicating Free Trial vs Paid Plan
   isLifetime?: boolean; // Explicit flag indicating Lifetime Active plan
+  isSuspended?: boolean; // Explicit flag when Admin stops/pauses the active plan
   trialEndDate?: string; // Preserved trial expiry date if present
   planHistory?: ShopPlanHistoryEntry[]; // Audit log of admin plan corrections
   status?: 'active' | 'expired' | 'suspended';
